@@ -100,6 +100,8 @@ class Service:
             if self.learn or len(self.critics) != 1 or self.window != 4:
                 raise ValueError("Online Dreamer needs one critic, four-frame windows, and no legacy critic learner")
             self.hl = hasattr(self.critics[0].value_head, "logits")
+            if getattr(a, "require_hl", False) and not self.hl:
+                raise ValueError("This Stage 2 run requires the trained HL-Gauss critic")
             self.online = OnlineDreamer(self, world)
         if a.world_resume:
             if self.online is None:
@@ -107,6 +109,7 @@ class Service:
             print(json.dumps(self.online.restore(a.world_resume)), flush=True)
         self.stats = dict(scored=0, seconds=0.0)
         print(json.dumps(dict(loaded=True, tasks=self.tasks, H=self.H, K=a.K, critics=len(self.critics),
+                              critic_head="hl-gauss" if hasattr(self.critics[0].value_head, "logits") else "scalar",
                               cont=self.cont, crafter_text=self.conditioned)), flush=True)
 
     # ---------------- the Stage-1 scorer (eval_slm_d4_env.py) ----------------
@@ -500,6 +503,7 @@ def main() -> None:
     p.add_argument("--tok", required=True, help="Dreamer 4 tokenizer checkpoint (the SLM's)")
     p.add_argument("--world-resume", type=Path, help="dreamer_online.pt beside the veRL checkpoint")
     p.add_argument("--critic", required=True, help="SLM checkpoint whose value head scores the imagined windows")
+    p.add_argument("--require-hl", action="store_true", help="Reject a scalar checkpoint for an HL-Gauss run")
     p.add_argument("--extra-critics", default="")
     p.add_argument("--critic-pessimism", type=float, default=0.0)
     p.add_argument("--text-tokenizer", default="", help="override the critic checkpoint's text_tokenizer path")

@@ -15,8 +15,8 @@ def center_plan_scores(scores):
     return scores - scores.mean(dim=1, keepdim=True)
 
 
-def grpo_losses(current, old, reference, advantages, mask):
-    current, old, reference = current[mask], old[mask], reference[mask]
+def policy_terms(current, old, advantages, mask):
+    current, old = current[mask], old[mask]
     advantage = advantages[:, None].expand_as(mask)[mask]
     log_ratio = (current - old).clamp(-20.0, 20.0)
     ratio = log_ratio.exp()
@@ -24,18 +24,27 @@ def grpo_losses(current, old, reference, advantages, mask):
     clipped = -advantage * ratio.clamp(0.8, 1.2)
     loss = torch.maximum(plain, clipped)
     loss = torch.where(advantage < 0, torch.minimum(loss, -3.0 * advantage), loss)
-    delta = (reference - current).clamp(-20.0, 20.0)
+    return loss.mean(), -log_ratio.detach(), (clipped > plain).float().mean().detach()
+
+
+def grpo_losses(current, old, reference, advantages, mask):
+    loss, old_kl, clip_fraction = policy_terms(current, old, advantages, mask)
+    delta = (reference[mask] - current[mask]).clamp(-20.0, 20.0)
     kl = (delta.exp() - delta - 1.0).clamp(-10.0, 10.0)
-    stats = dict(clip_fraction=(clipped > plain).float().mean().detach(), reference_kl=kl.mean().detach())
-    return loss.mean(), 0.01 * kl.mean(), -log_ratio.detach(), stats
+    stats = dict(clip_fraction=clip_fraction, reference_kl=kl.mean().detach())
+    return loss, 0.01 * kl.mean(), old_kl, stats
 
 
-def token_log_probs(model, batch, entropy=False):
+def response_logits(model, batch):
     start = batch.input_ids.shape[1] - batch.response_mask.shape[1]
     logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask,
                    pixel_values=batch.pixel_values, use_cache=False).logits[:, start - 1:-1]
+    return logits, batch.input_ids[:, start:]
+
+
+def token_log_probs(model, batch, entropy=False):
+    logits, labels = response_logits(model, batch)
     logits = logits.float()
-    labels = batch.input_ids[:, start:]
     if entropy:
         log_probs = logits.log_softmax(dim=-1)
         finite_log_probs = torch.where(log_probs.isfinite(), log_probs, 0.0)
@@ -46,6 +55,8 @@ def token_log_probs(model, batch, entropy=False):
 
 class CrafterGroupLearner(Learner):
     """Use Sample Factory's minibatching, AdamW step, clipping and policy version."""
+
+    cache_reference_log_probs = True
 
     def __init__(self, actor, reference, batch_size):
         cfg = SimpleNamespace(serial_mode=True, rollout=1, recurrence=1, with_vtrace=False,
@@ -92,19 +103,18 @@ class CrafterGroupLearner(Learner):
                 log_probs, ent = self.log_probs(self.actor_critic, mb, entropy=True)
                 old.append(log_probs)
                 entropy.append(ent[mb.response_mask])
-                reference.append(self.log_probs(self.reference, mb))
+                if self.cache_reference_log_probs:
+                    reference.append(self.log_probs(self.reference, mb))
         batch["old_log_probs"] = torch.cat(old)
-        batch["reference_log_probs"] = torch.cat(reference)
+        if reference:
+            batch["reference_log_probs"] = torch.cat(reference)
         self.actor_critic.train()
         stats = self._train(batch, self.batch_size, size, 0) or {}
         self.env_steps += real_steps
         return {**stats, "entropy": float(torch.cat(entropy).mean()), "optimizer_steps": self.train_step}
 
 
-def make_plan_batch(groups, n_plans, pad_id, device):
-    if not groups or any(len(group) != n_plans for group in groups):
-        raise ValueError("Every sampled state must have a complete group of plans")
-    plans = [plan for group in groups for plan in group]
+def pack_responses(plans, pad_id, device, tokenizer=None):
     prompts = {len(plan["prompt_ids"]) for plan in plans}
     if len(prompts) != 1:
         raise ValueError("The Crafter all-achievements task must use one prompt length")
@@ -112,18 +122,36 @@ def make_plan_batch(groups, n_plans, pad_id, device):
     lengths = [len(plan["response_ids"]) for plan in plans]
     if min(lengths) < 1:
         raise ValueError("Empty plans cannot be used as GRPO candidates")
-    scores = torch.tensor([[p["reward"] for p in group] for group in groups], dtype=torch.float32)
-    if not torch.isfinite(scores).all():
-        raise ValueError("Dreamer returned non-finite plan scores")
     max_response = max(lengths)
     ids = torch.full((len(plans), prompt_size + max_response), pad_id, dtype=torch.long)
     for i, (plan, length) in enumerate(zip(plans, lengths, strict=True)):
         ids[i, :prompt_size + length] = torch.tensor(plan["prompt_ids"] + plan["response_ids"])
     mask = torch.arange(max_response)[None, :] < torch.tensor(lengths)[:, None]
     batch = TensorDict(input_ids=ids, attention_mask=torch.cat((torch.ones_like(ids[:, :prompt_size]), mask), dim=1),
-                       response_mask=mask, pixel_values=torch.stack([torch.as_tensor(p["window"]) for p in plans]).float(),
-                       advantages=center_plan_scores(scores).flatten())
+                       response_mask=mask, pixel_values=torch.stack([torch.as_tensor(p["window"]) for p in plans]).float())
+    if tokenizer is not None:
+        from .phasic_actor import text_roles
+
+        batch["text_mask"] = torch.zeros_like(mask)
+        for i, (plan, length) in enumerate(zip(plans, lengths, strict=True)):
+            batch["text_mask"][i, :length] = text_roles(tokenizer, plan["response_ids"])
+    return TensorDict({name: value.to(device) for name, value in batch.items()})
+
+
+def make_plan_batch(groups, n_plans, pad_id, device, *, normalize=False, tokenizer=None):
+    if not groups or any(len(group) != n_plans for group in groups):
+        raise ValueError("Every sampled state must have a complete group of plans")
+    plans = [plan for group in groups for plan in group]
+    batch = pack_responses(plans, pad_id, device, tokenizer)
+    scores = torch.tensor([[p["reward"] for p in group] for group in groups], dtype=torch.float32)
+    if not torch.isfinite(scores).all():
+        raise ValueError("Dreamer returned non-finite plan scores")
+    advantages = center_plan_scores(scores)
+    reward_std = scores.std(dim=1, keepdim=True)
+    if normalize:
+        advantages = advantages / (reward_std + 1e-6)
+    batch["advantages"] = advantages.flatten().to(device)
     stats = dict(groups=len(groups), plans=len(plans), dream_score=float(scores.mean()),
-                 advantage_std=float(scores.std(dim=1).mean()),
+                 reward_std=float(reward_std.mean()), advantage_std=float(advantages.std(dim=1).mean()),
                  parse_rate=sum(p["parsed"] for p in plans) / len(plans))
-    return TensorDict({name: value.to(device) for name, value in batch.items()}), stats
+    return batch, stats

@@ -171,7 +171,7 @@ async def train(args):
 
     output = Path(args.output)
     with (output / "settings.json").open("x", encoding="utf-8") as file:
-        json.dump(vars(args), file, indent=2)
+        json.dump({**vars(args), "norm_adv_by_std_in_grpo": bool(args.phasic_every)}, file, indent=2)
     np.random.seed(42)
     torch.manual_seed(42)
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
@@ -180,7 +180,16 @@ async def train(args):
                                                 attn_implementation="sdpa").cuda().float()
     reference = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True,
                                                     attn_implementation="sdpa").cuda().float()
-    learner = CrafterGroupLearner(actor, reference, args.minibatch)
+    teacher = None
+    if args.phasic_every:
+        from .sf_grpo_phasic import PhasicGroupLearner
+        from .teacher_bc import teacher_responses
+
+        teacher = await asyncio.to_thread(teacher_responses, args.model, args.teacher_train_dir,
+                                          args.teacher_label_file, args.teacher_latent_file, planner.plan_len, 384)
+        learner = PhasicGroupLearner(actor, reference, args.minibatch)
+    else:
+        learner = CrafterGroupLearner(actor, reference, args.minibatch)
     with ExitStack() as stack:
         state = await planner.connect(stack, args.envs, 170000000, 1000, True)
         for step in range(1, args.updates + 1):
@@ -190,23 +199,36 @@ async def train(args):
             collected = perf_counter()
             dreamer = await planner.update_dreamer(state)
             world_updated = perf_counter()
-            batch, metrics = make_plan_batch(groups, planner.n_plans, tokenizer.pad_token_id, learner.device)
+            batch, metrics = make_plan_batch(groups, planner.n_plans, tokenizer.pad_token_id, learner.device,
+                                             normalize=teacher is not None, tokenizer=tokenizer if teacher else None)
             expected_groups = args.envs * (args.rollout_steps // args.train_every)
             if len(groups) != expected_groups:
                 raise RuntimeError(f"Collected {len(groups)} complete GRPO groups, expected {expected_groups}")
             actor_metrics = learner.train_groups(batch, args.envs * args.rollout_steps)
             actor_updated = perf_counter()
+            auxiliary_metrics = {}
+            if teacher is not None and step % args.phasic_every == 0:
+                print(f"Teacher BC phase after GRPO update {step}", flush=True)
+                auxiliary_metrics, rows = learner.auxiliary(teacher, step, args.phasic_steps, args.phasic_batch)
+                critic_metrics = await asyncio.to_thread(state.chunks[0][1]._call, "teacher_critic",
+                                                        args.teacher_train_dir, args.teacher_latent_file, rows)
+                if critic_metrics["aux/critic_updates"] == 0:
+                    raise RuntimeError("Teacher phase produced no HL-Gauss critic updates")
+                auxiliary_metrics.update(critic_metrics)
+                auxiliary_metrics["bc_seconds"] = perf_counter() - actor_updated
+            sync_start = perf_counter()
             synced = await planner.llm_client.update(actor, output)
             write_metrics(output, dict(update=step, real_steps=learner.env_steps,
                                         seconds=perf_counter() - start, rollout_seconds=collected - start,
                                         world_seconds=world_updated - collected, actor_seconds=actor_updated - world_updated,
-                                        sync_seconds=perf_counter() - actor_updated, vllm_parameters_loaded=synced,
+                                        sync_seconds=perf_counter() - sync_start, vllm_parameters_loaded=synced,
                                         generated_tokens=planner.llm_client.generated_tokens - tokens_before,
                                         real_steps_per_second=args.envs * args.rollout_steps / (perf_counter() - start),
                                         cuda_actor_peak_gib=torch.cuda.max_memory_allocated() / 2**30,
                                         episodes=len(episodes), train_achievements=float(np.mean(
                                             [ep["achievements"] for ep in episodes])) if episodes else None,
-                                        rollout_chunks_seconds=timing, dreamer=dreamer, **metrics, **actor_metrics))
+                                        rollout_chunks_seconds=timing, dreamer=dreamer, **metrics, **actor_metrics,
+                                        **auxiliary_metrics))
             if step % args.validate_every == 0:
                 with ExitStack() as validation_stack:
                     validation = await planner.connect(validation_stack, args.val_envs, 150000000, args.val_cap, False)
@@ -225,10 +247,22 @@ def main():
                           ("updates", 400), ("val-envs", 16), ("val-cap", 1000), ("validate-every", 20), ("save-every", 10)):
         parser.add_argument("--" + name, type=int, default=default)
     parser.add_argument("--vllm-memory", type=float, default=0.35)
+    parser.add_argument("--phasic-every", type=int, default=0)
+    parser.add_argument("--phasic-steps", type=int, default=64)
+    parser.add_argument("--phasic-batch", type=int, default=64)
+    parser.add_argument("--teacher-train-dir")
+    parser.add_argument("--teacher-label-file")
+    parser.add_argument("--teacher-latent-file")
     args = parser.parse_args()
     if min(args.envs, args.rollout_steps, args.train_every, args.minibatch, args.updates,
            args.val_envs, args.val_cap, args.validate_every, args.save_every) < 1 or args.rollout_steps % args.train_every:
         parser.error("positive counts and rollout-steps divisible by train-every are required")
+    if args.phasic_every < 0 or (args.phasic_every and (
+        min(args.phasic_steps, args.phasic_batch) < 1 or not all((
+            args.teacher_train_dir, args.teacher_label_file, args.teacher_latent_file,
+        ))
+    )):
+        parser.error("phasic BC requires positive update counts and teacher dataset paths")
     asyncio.run(train(args))
 
 

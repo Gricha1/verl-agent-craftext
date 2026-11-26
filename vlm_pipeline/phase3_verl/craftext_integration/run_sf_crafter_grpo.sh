@@ -26,6 +26,14 @@ case "${1:-smoke}" in
     *) exit 2 ;;
 esac
 
+if [[ "${SF_PHASIC_BC:-0}" == 1 ]]; then
+    : "${SF_TEACHER_TRAIN:?}" "${SF_TEACHER_LABELS:?}" "${SF_TEACHER_LATENTS:?}"
+    planner+=(--phasic-every 2 --teacher-train-dir "$SF_TEACHER_TRAIN"
+              --teacher-label-file "$SF_TEACHER_LABELS" --teacher-latent-file "$SF_TEACHER_LATENTS")
+    if [[ "${1:-smoke}" == smoke ]]; then planner+=(--phasic-steps 2 --phasic-batch 8); fi
+    world+=(--require-hl)
+fi
+
 [[ ! -e "$RUN_ROOT/settings.json" ]]
 mkdir -p "$RUN_ROOT/dreamer"
 socket=/tmp/crafter_sf_dreamer.sock
