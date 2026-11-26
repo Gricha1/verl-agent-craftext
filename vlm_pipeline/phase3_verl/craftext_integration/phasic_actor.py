@@ -10,7 +10,7 @@ from transformers import AutoModelForCausalLM
 
 from craftext_integration.teacher_bc import teacher_responses
 from verl.utils import tensordict_utils as tu
-from verl.utils.metric import AggregationType, Metric, reduce_metrics
+from verl.utils.metric import AggregationType, Metric
 from verl.utils.torch_functional import masked_sum
 from verl.workers.utils.padding import no_padding_2_padding
 
@@ -128,7 +128,12 @@ class PhasicActor:
                     examples = teacher.sample(batch_size, f"crafter-phasic:{step}:{index}", include_rows=True)
                     batch, rows = self.teacher_batch(teacher, examples)
                     result = self.worker.train_batch(batch)
-                    results.append(reduce_metrics(tu.get(result, "metrics")))
+                    metrics = tu.get(result, "metrics")
+                    results.append({
+                        "bc_ce": Metric.aggregate_dp(metrics["bc_ce"]),
+                        "bc_plan_kl": Metric.aggregate_dp(metrics["bc_plan_kl"]),
+                        "grad_norm": metrics["grad_norm"],
+                    })
                     batches.append(rows)
         finally:
             self.engine.optimizer = original_optimizer
