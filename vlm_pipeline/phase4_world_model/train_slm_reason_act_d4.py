@@ -168,8 +168,8 @@ def main():
                    "with an HL-Gauss value head, trained on the value targets only (cross-entropy), as the ZeroHero critic")
     p.add_argument("--dreamer-h", default="", help="dir with h_train.pt / h_val.pt (cache_dreamer_h.py): Dreamer 4 h_t tokens")
     a = p.parse_args()
-    if a.resume_checkpoint and (a.from_run or a.critic_from):
-        p.error("--resume-checkpoint is for the joint Stage 1 trainer")
+    if a.resume_checkpoint and a.from_run:
+        p.error("--resume-checkpoint restores the existing training state")
     if a.value_gae_lambda is not None:
         if not 0 <= a.value_gae_lambda <= 1 or not 1 <= a.value_gae_horizon <= a.value_horizon:
             p.error("GAE requires lambda in [0, 1] and a horizon within the valid reward window")
@@ -188,7 +188,7 @@ def main():
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = torch.device("cuda")
     tok = FrozenTokenizer(a.tok, history=4, device=device)
-    lpips = LpipsPerceptual(net="alex", up=128).to(device)
+    lpips = None if a.critic_from else LpipsPerceptual(net="alex", up=128).to(device)
     protos, index, names = tile_prototypes()
     protos, index, names = torch.from_numpy(protos).to(device), torch.from_numpy(index).to(device), list(names)
     text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer) / "tokenizer.json"))
@@ -267,19 +267,26 @@ def main():
         N = len(acts)
         value, vmask = np.zeros(N, np.float32), np.zeros(N, np.float32)
         lab = {}
-        for line in open(Path(a.frame_labels) / f"{root.name}.jsonl"):   # labels of this dir (train / val)
-            r = json.loads(line); lab[r["row"]] = r["reasoning"]
+        if not a.critic_from:
+            with open(Path(a.frame_labels) / f"{root.name}.jsonl") as labels:
+                for line in labels:
+                    r = json.loads(line); lab[r["row"]] = r["reasoning"]
         rows, texts = [], []
         for s, n in zip(man["starts"], man["lengths"]):
             G, ended = 0.0, bool(died[s + n - 1])
             for t in range(n - 2, -1, -1):   # rewards[s + t] is the reward of the action in frame t; the last frame has none
                 G = rew[s + t] + a.value_gamma * G
                 value[s + t] = G; vmask[s + t] = float(ended or n - 1 - t >= a.value_horizon)
+            if a.critic_from:
+                continue
             for t in range(n - 1):
                 if s + t in lab:
                     nxt = acts[s + t:min(s + t + max(a.plan, 1), s + n - 1)]
                     act = (f"<plan>{', '.join(NAMES[x] for x in nxt)}</plan>" if a.plan else f"<action>{NAMES[nxt[0]]}</action>")
                     rows.append(s + t); texts.append(f"<reasoning>\n{lab[s + t]}\n</reasoning>\n{act}")
+        if a.critic_from:
+            return (torch.zeros(N, dtype=torch.long, device=device), torch.from_numpy(value).to(device),
+                    torch.from_numpy(vmask).to(device), None, None, None, None)
         ids = text(texts, add_special_tokens=False)["input_ids"]
         targets, has = [[EOS] for _ in range(N)], np.zeros(N, np.float32)
         long_ = 0
@@ -441,11 +448,40 @@ def main():
                     value_corr=float(torch.corrcoef(torch.stack([y, pr]))[0, 1]), value_mean_pred=float(pr.mean()),
                     value_mean_target=float(y.mean()), n=int(n))
 
+    def restore_training_state():
+        state = torch.load(a.resume_checkpoint, map_location="cpu", weights_only=False)
+        step = int(state["step"])
+        if not 0 <= step < a.steps:
+            raise ValueError(f"Checkpoint step {step} is outside the requested training schedule")
+        if state["tasks"] != tasks or bool(state.get("critic_hl")) != bool(a.critic_from):
+            raise ValueError("Checkpoint task definitions or critic architecture differ")
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["optimizer"])
+        torch.set_rng_state(state["torch_rng"])
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
+        np.random.set_state(state["numpy_rng"])
+        print(f"Stage 1 restored full training state at step {step}", flush=True)
+        return state
+
+    def save_training_state(state, targets):
+        state.update(optimizer=opt.state_dict(), torch_rng=torch.get_rng_state(),
+                     cuda_rng=torch.cuda.get_rng_state(device), numpy_rng=np.random.get_state())
+        for path in targets:
+            temporary = path.with_suffix(".tmp")
+            torch.save(state, temporary)
+            temporary.replace(path)
+
     log = open(out / "metrics.jsonl", "a")
     if a.critic_from:   # stage-1 critic: value cross-entropy only, on the frames with a value target
-        res = evaluate_critic(0); log.write(json.dumps(res) + "\n"); log.flush(); print("[val]", json.dumps(res), flush=True)
         ti = torch.nonzero(mt > 0)[:, 0]
         best, step, t0, run_ce = None, 0, time.time(), 0.0
+        if a.resume_checkpoint:
+            state = restore_training_state()
+            best, step = state["best"], int(state["step"])
+            gen.set_state(state["val_rng"])
+        else:
+            res = evaluate_critic(0); log.write(json.dumps(res) + "\n"); log.flush(); print("[val]", json.dumps(res), flush=True)
+        start_step = step
         model.train()
         while step < a.steps:
             for g_ in opt.param_groups:
@@ -457,16 +493,19 @@ def main():
             opt.zero_grad(set_to_none=True); loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); step += 1; run_ce += float(loss)
-            if step % 100 == 0:
-                print(f"step {step} value_ce {run_ce / 100:.4f} lr {lr_at(step):.2e} gnorm {gn.item():.2f} "
-                      f"{step / (time.time() - t0):.2f} it/s", flush=True); run_ce = 0.0
+            if (step - start_step) % 100 == 0 or step == a.steps:
+                count = (step - start_step) % 100 or 100
+                print(f"step {step} value_ce {run_ce / count:.4f} lr {lr_at(step):.2e} gnorm {gn.item():.2f} "
+                      f"{(step - start_step) / (time.time() - t0):.2f} it/s", flush=True); run_ce = 0.0
             if step % a.eval_every == 0 or step == a.steps:
                 res = evaluate_critic(step); log.write(json.dumps(res) + "\n"); log.flush(); print("[val]", json.dumps(res), flush=True)
-                state = dict(model=model.state_dict(), step=step, args=vars(a), val=res, tasks=tasks,
-                             critic_hl=model.value_head.cfg, critic_from=a.critic_from)
-                torch.save(state, out / "latest.pt")          # only the final and the best checkpoint are kept
+                targets = [out / "latest.pt"]
                 if best is None or res["value_ce"] < best:
-                    best = res["value_ce"]; torch.save(state, out / "best.pt")
+                    best = res["value_ce"]
+                    targets.append(out / "best.pt")
+                state = dict(model=model.state_dict(), step=step, args=saved_args, val=res, tasks=tasks, best=best,
+                             critic_hl=model.value_head.cfg, critic_from=a.critic_from, val_rng=gen.get_state())
+                save_training_state(state, targets)
         print("TRAIN_DONE", step, flush=True)
         return
     if a.from_run:
@@ -513,19 +552,9 @@ def main():
     model.train()
     best = None
     if a.resume_checkpoint:
-        state = torch.load(a.resume_checkpoint, map_location="cpu", weights_only=False)
+        state = restore_training_state()
         step = start_step = int(state["step"])
-        if not 0 <= step < a.steps:
-            raise ValueError(f"Checkpoint step {step} is outside the requested training schedule")
-        if state["tasks"] != tasks:
-            raise ValueError("Checkpoint task definitions differ")
-        model.load_state_dict(state["model"])
-        opt.load_state_dict(state["optimizer"])
         ema, best = dict(state["loss_ema"]), state["best"]
-        torch.set_rng_state(state["torch_rng"])
-        torch.cuda.set_rng_state(state["cuda_rng"], device)
-        np.random.set_state(state["numpy_rng"])
-        print(f"Stage 1 restored full training state at step {step}", flush=True)
     while step < a.steps:
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
@@ -565,16 +594,12 @@ def main():
             if is_best:
                 best = res["text_nll"]
             state = dict(model=model.state_dict(), step=step, args=saved_args, val=res, tasks=tasks,
-                         optimizer=opt.state_dict(), loss_ema=ema, best=best, torch_rng=torch.get_rng_state(),
-                         cuda_rng=torch.cuda.get_rng_state(device), numpy_rng=np.random.get_state())
+                         loss_ema=ema, best=best)
             (out / "checkpoints").mkdir(exist_ok=True)
             targets = [out / "checkpoints" / f"step_{step:06d}.pt", out / "latest.pt"]
             if is_best:
                 targets.append(out / "best.pt")
-            for path in targets:
-                temporary = path.with_suffix(".tmp")
-                torch.save(state, temporary)
-                temporary.replace(path)
+            save_training_state(state, targets)
     print("TRAIN_DONE", step, flush=True)
 
 
