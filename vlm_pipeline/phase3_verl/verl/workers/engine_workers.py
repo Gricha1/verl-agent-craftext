@@ -39,7 +39,7 @@ from verl.utils.distributed import initialize_global_process_group_ray, set_numa
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.metric.utils import Metric, reduce_metrics
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
@@ -257,6 +257,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
         epochs = tu.pop(data, key="epochs", default=1)
         seed = tu.pop(data, key="seed", default=42)
         dataloader_kwargs = tu.pop(data, key="dataloader_kwargs", default={})
+        bc_settings = tu.pop(data, key="crafter_bc_settings", default=None)
+        bc_step = tu.pop(data, key="crafter_bc_step", default=None)
+        if bc_settings is not None:
+            from craftext_integration.teacher_bc import append_teacher_responses
+
+            if self.engine.get_data_parallel_size() != 1:
+                raise ValueError("Crafter BC auxiliary batches currently require a single actor GPU")
 
         assert mini_batch_size is not None or num_mini_batch is not None
 
@@ -288,6 +295,17 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
             for batch_idx, mini_batch_td in enumerate(dataloader):
                 maybe_fix_3d_position_ids(mini_batch_td)
+                if bc_settings is not None:
+                    mini_batch_td = append_teacher_responses(mini_batch_td, bc_settings, f"{seed}:{bc_step}:{batch_idx}")
+                phase = getattr(self.engine, "crafter_phasic", None)
+                if phase is not None:
+                    from craftext_integration.phasic_actor import role_mask
+
+                    roles, responses = role_mask(mini_batch_td)
+                    tu.assign_non_tensor(
+                        mini_batch_td, crafter_phase_text_tokens=max(int((roles & responses).sum()), 1),
+                        crafter_phase_beta=phase.beta,
+                    )
                 # add global token num
                 if "input_ids" in mini_batch_td:
                     global_token_num = mini_batch_td["input_ids"].offsets().diff().tolist()  # (total_nnz,)
@@ -711,18 +729,41 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
+        phase = self._crafter_phase() if "crafter_text_roles" in data else None
         output = self.actor.train_mini_batch(data=data)
+        if phase is not None and output is not None:
+            metrics = tu.get(output, "metrics")
+            metrics["text_kl_beta"] = [phase.beta]
+            phase.adapt(float(reduce_metrics(dict(metrics))["text_kl"]))
+            tu.assign_non_tensor(output, metrics=metrics)
         return output.cpu() if output is not None else None
+
+    def _crafter_phase(self):
+        phase = getattr(self.actor.engine, "crafter_phasic", None)
+        if phase is None:
+            from craftext_integration.phasic_actor import PhasicActor
+
+            phase = self.actor.engine.crafter_phasic = PhasicActor(self.actor, self.config.model.path)
+        return phase
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def crafter_teacher_phase(self, source, step, steps, batch_size):
+        return self._crafter_phase().auxiliary(source, step, steps, batch_size)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
+        if int(os.environ.get("PHASIC_EVERY", "0")):
+            self._crafter_phase().load(local_path)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+        phase = getattr(self.actor.engine, "crafter_phasic", None)
+        if phase is not None:
+            phase.save(local_path)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):

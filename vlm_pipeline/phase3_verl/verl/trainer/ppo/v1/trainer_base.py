@@ -490,6 +490,11 @@ class PPOTrainer(ABC):
                 self._start_profiling()
                 batch = self.step(metrics, self.timing_raw)
                 self._stop_profiling()
+                crafter = self.config.get("craftext", {})
+                every = int(crafter.get("phasic_every", 0))
+                if every and self.global_steps % every == 0:
+                    with marked_timer("teacher_bc", self.timing_raw, color="purple"):
+                        metrics.update(self._crafter_teacher_phase(crafter))
 
                 # 2. save checkpoint
                 if self.config.trainer.save_freq > 0 and (
@@ -543,6 +548,27 @@ class PPOTrainer(ABC):
         self.on_train_end()
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+
+    def _crafter_teacher_phase(self, config):
+        from multiprocessing.connection import Client
+
+        source = (
+            self.config.actor_rollout_ref.model.path,
+            config.bc_train_dir,
+            config.bc_label_file,
+            config.bc_latent_file,
+            int(config.plan_len),
+            int(config.bc_max_target),
+        )
+        result, = self.actor_rollout_wg.crafter_teacher_phase(
+            source, self.global_steps, int(config.phasic_steps), int(config.phasic_batch)
+        )
+        with Client(config.dreamer_socket, family="AF_UNIX", authkey=b"dreamer") as connection:
+            connection.send(("teacher_critic", source[1], source[3], result["rows"]))
+            critic_metrics = connection.recv()
+        if isinstance(critic_metrics, Exception):
+            raise RuntimeError("Crafter critic teacher phase failed") from critic_metrics
+        return {**result["metrics"], **critic_metrics}
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         train_batch_size = self.config.data.train_batch_size
@@ -1815,6 +1841,24 @@ class PPOTrainer(ABC):
             config=self.config.algorithm,
         )
 
+        craftext = self.config.get("craftext", {})
+        if self.config.algorithm.adv_estimator == "grpo" and craftext.get("n_plans", 0) > 1:
+            from craftext_integration.metrics import plan_group_metrics
+
+            mask = data.batch["response_mask"].bool()
+            non_padding = torch.tensor(
+                [not tag.get("is_padding", False) for tag in batch.tags], dtype=torch.bool, device=mask.device
+            )
+            rows = (mask.any(dim=1) & non_padding).nonzero(as_tuple=True)[0]
+            first_token = mask[rows].int().argmax(dim=1)
+            scores = (data.batch["token_level_rewards"][rows] * mask[rows]).sum(dim=1)
+            advantages = data.batch["advantages"][rows, first_token]
+            metrics.update(plan_group_metrics(
+                data.non_tensor_batch["uid"][rows.cpu().numpy()],
+                scores.tolist(),
+                advantages.tolist(),
+            ))
+
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
         if self.config.algorithm.use_kl_in_reward:
@@ -1889,6 +1933,22 @@ class PPOTrainer(ABC):
         }
         batch.extra_info.update(extra_info)
 
+        crafter = self.config.get("craftext", {})
+        bc_weight = float(crafter.get("bc_weight", 0))
+        if bc_weight > 0:
+            if self.config.actor_rollout_ref.actor.use_kl_loss or self.config.algorithm.use_kl_in_reward:
+                raise ValueError("The Crafter BC experiment replaces the reference KL penalty")
+            batch.extra_info["crafter_bc_step"] = self.global_steps
+            batch.extra_info["crafter_bc_settings"] = (
+                bc_weight,
+                int(crafter.bc_examples),
+                self.config.actor_rollout_ref.model.path,
+                crafter.bc_train_dir,
+                crafter.bc_label_file,
+                crafter.bc_latent_file,
+                int(crafter.plan_len),
+                int(crafter.bc_max_target),
+            )
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")

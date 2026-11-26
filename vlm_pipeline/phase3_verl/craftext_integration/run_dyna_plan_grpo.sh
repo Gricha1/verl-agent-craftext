@@ -17,7 +17,7 @@ NUM_ENVS="${NUM_ENVS:-32}"; VAL_ENVS="${VAL_ENVS:-16}"
 N_PLANS="${N_PLANS:-8}"; PLAN_LEN="${PLAN_LEN:-16}"; TRAIN_EVERY="${TRAIN_EVERY:-4}"; STEPS_PER_ROLLOUT="${STEPS_PER_ROLLOUT:-32}"
 EPISODE_CAP="${EPISODE_CAP:-1000}"; VAL_MAX_STEPS="${VAL_MAX_STEPS:-1000}"
 TOTAL_EPOCHS="${TOTAL_EPOCHS:-200}"; TEST_FREQ="${TEST_FREQ:-20}"; SAVE_FREQ="${SAVE_FREQ:-10}"; VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-true}"
-ACTOR_LR="${ACTOR_LR:-1e-5}"; CLIP="${CLIP:-0.2}"; KL_COEF="${KL_COEF:-0.01}"; NORM_ADV_BY_STD="${NORM_ADV_BY_STD:-false}"
+ACTOR_LR="${ACTOR_LR:-1e-5}"; CLIP="${CLIP:-0.2}"; KL_COEF="${KL_COEF:-0.01}"
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-8}"   # in prompts (lanes), as veRL counts it
 PPO_MICRO_BATCH_SIZE="${PPO_MICRO_BATCH_SIZE:-64}"
 MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-512}"; MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-192}"; PER_TURN_MAX_TOKENS="${PER_TURN_MAX_TOKENS:-176}"
@@ -28,6 +28,13 @@ WORLD_FT_STEPS="${WORLD_FT_STEPS:-0}"
 RESUME_MODE=auto
 resume_args=()
 world_resume_args=()
+host_memory_args=()
+if [[ -n "${RAY_OBJECT_STORE_BYTES:-}" ]]; then
+  host_memory_args+=("+ray_kwargs.ray_init.object_store_memory=$RAY_OBJECT_STORE_BYTES")
+fi
+if [[ -n "${TRANSFER_QUEUE_STORAGE_UNITS:-}" ]]; then
+  host_memory_args+=("transfer_queue.backend.SimpleStorage.num_data_storage_units=$TRANSFER_QUEUE_STORAGE_UNITS")
+fi
 if [[ "${WORLD_FT_STEPS}" != 0 ]]; then
   [[ "${GAME}" == crafter ]] || { echo "Online Dreamer requires Crafter" >&2; exit 1; }
   [[ ! -e "${RUN_ROOT}/checkpoints/latest_checkpointed_iteration.txt" ]] || {
@@ -52,7 +59,35 @@ elif [[ -n "${ONLINE_RESUME_FROM:-}" ]]; then
   echo "ONLINE_RESUME_FROM requires online Dreamer" >&2
   exit 1
 fi
+
+# Use the veRL default for fresh runs and retain the original objective on resume.
+if [[ -z "${NORM_ADV_BY_STD:-}" ]]; then
+  source_run=""
+  if [[ -n "${ONLINE_RESUME_FROM:-}" ]]; then
+    source_run="$(dirname -- "$(dirname -- "$ONLINE_RESUME_FROM")")"
+  elif [[ -f "${RUN_ROOT}/checkpoints/latest_checkpointed_iteration.txt" ]]; then
+    source_run="${RUN_ROOT}"
+  fi
+  if [[ -n "$source_run" ]]; then
+    saved_config="$source_run/hydra/.hydra/config.yaml"
+    if [[ -r "$saved_config" ]]; then
+      NORM_ADV_BY_STD="$(sed -nE 's/^  norm_adv_by_std_in_grpo: (true|false)[[:space:]]*$/\1/p' "$saved_config")"
+    fi
+    if [[ "${NORM_ADV_BY_STD:-}" != true && "${NORM_ADV_BY_STD:-}" != false ]]; then
+      echo "Set NORM_ADV_BY_STD to the original run's value. It could not be read from $saved_config" >&2
+      exit 1
+    fi
+  else
+    NORM_ADV_BY_STD=true
+  fi
+fi
+
 LOGGER_BACKENDS="${LOGGER_BACKENDS:-[console,file]}"
+export PHASIC_EVERY="${PHASIC_EVERY:-0}"
+if (( PHASIC_EVERY > 0 )) && [[ "${USE_KL_LOSS:-true}" != false || "${BC_WEIGHT:-0}" != 0 ]]; then
+  echo "Phasic Crafter uses its own text KL and separate teacher updates." >&2
+  exit 1
+fi
 mkdir -p "${RUN_ROOT}"/{ray,dataset,checkpoints,logs,dreamer}
 export CRAFTEXT_LEGACY_ROOT="${CHECKOUT}" PYTHONUNBUFFERED=1
 export PYTHONPATH="${REPO_ROOT}:${REPO_ROOT}/craftext_integration/vllm_plugin_site:${PYTHONPATH:-}"
@@ -104,7 +139,7 @@ cd "${REPO_ROOT}"
   actor_rollout_ref.actor.use_dynamic_bsz=true actor_rollout_ref.actor.ppo_max_token_len_per_gpu="${MAX_TOKEN_LEN:-131072}" \
   actor_rollout_ref.ref.log_prob_use_dynamic_bsz=true actor_rollout_ref.ref.log_prob_max_token_len_per_gpu="${MAX_TOKEN_LEN:-131072}" \
   actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=true actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="${MAX_TOKEN_LEN:-131072}" \
-  actor_rollout_ref.actor.use_kl_loss=true actor_rollout_ref.actor.kl_loss_coef="${KL_COEF}" actor_rollout_ref.actor.kl_loss_type=low_var_kl \
+  actor_rollout_ref.actor.use_kl_loss="${USE_KL_LOSS:-true}" actor_rollout_ref.actor.kl_loss_coef="${KL_COEF}" actor_rollout_ref.actor.kl_loss_type=low_var_kl \
   actor_rollout_ref.actor.calculate_entropy=true actor_rollout_ref.actor.entropy_coeff=0 \
   actor_rollout_ref.actor.use_torch_compile=false actor_rollout_ref.actor.fsdp_config.use_torch_compile=false \
   actor_rollout_ref.actor.fsdp_config.param_offload=false actor_rollout_ref.actor.fsdp_config.optimizer_offload=false \
@@ -132,11 +167,16 @@ cd "${REPO_ROOT}"
   trainer.test_freq="${TEST_FREQ}" trainer.save_freq="${SAVE_FREQ}" \
   trainer.resume_mode="${RESUME_MODE}" \
   "${resume_args[@]}" \
+  "${host_memory_args[@]}" \
   "trainer.logger=${LOGGER_BACKENDS}" trainer.project_name=stage2_dyna_verl trainer.experiment_name="$(basename "${RUN_ROOT}")" \
   trainer.default_local_dir="${RUN_ROOT}/checkpoints" \
   +ray_kwargs.ray_init.runtime_env.env_vars.CRAFTEXT_LEGACY_ROOT="${CHECKOUT}" \
   +ray_kwargs.ray_init._temp_dir=/tmp/ray \
   +craftext.game="${GAME}" +craftext.dreamer_socket="${DREAMER_SOCKET}" +craftext.dreamer_world_ft_steps="${WORLD_FT_STEPS}" \
+  +craftext.dreamer_text="${D_CRAFTER_TEXT:-false}" \
+  +craftext.bc_weight="${BC_WEIGHT:-0}" +craftext.bc_examples="${BC_EXAMPLES:-8}" +craftext.bc_max_target=384 \
+  +craftext.phasic_every="${PHASIC_EVERY}" +craftext.phasic_steps="${PHASIC_STEPS:-64}" +craftext.phasic_batch="${PHASIC_BATCH:-64}" \
+  +craftext.bc_train_dir=/q/train +craftext.bc_label_file=/ql/train.jsonl +craftext.bc_latent_file=/latents/z_train.pt \
   +craftext.n_plans="${N_PLANS}" +craftext.plan_len="${PLAN_LEN}" +craftext.train_every="${TRAIN_EVERY}" \
   +craftext.steps_per_rollout="${STEPS_PER_ROLLOUT}" +craftext.episode_cap="${EPISODE_CAP}" +craftext.val_max_steps="${VAL_MAX_STEPS}" \
   +craftext.per_turn_max_tokens="${PER_TURN_MAX_TOKENS}" +craftext.num_envs="${NUM_ENVS}" \

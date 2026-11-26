@@ -58,15 +58,15 @@ class DreamerClient:
             raise RuntimeError("dreamer_service failed") from reply
         return reply
 
-    def first(self, frames, tasks, learn=False):
-        return self._call("first", list(frames), list(tasks), bool(learn))
+    def first(self, frames, tasks, learn=False, contexts=None):
+        return self._call("first", list(frames), list(tasks), bool(learn), contexts)
 
-    def reset(self, lanes, frames, tasks):
-        return self._call("reset", list(lanes), list(frames), list(tasks))
+    def reset(self, lanes, frames, tasks, contexts=None):
+        return self._call("reset", list(lanes), list(frames), list(tasks), contexts)
 
-    def step(self, lanes, actions, frames, rewards=None, ends=None):
+    def step(self, lanes, actions, frames, rewards=None, ends=None, contexts=None):
         return self._call("step", list(lanes), [int(a) for a in actions], list(frames),
-                          [float(r) for r in (rewards or [0.0] * len(lanes))], list(ends or [""] * len(lanes)))
+                          [float(r) for r in (rewards or [0.0] * len(lanes))], list(ends or [""] * len(lanes)), contexts)
 
     def update(self):
         return self._call("update")
@@ -103,6 +103,24 @@ class CrafterVectorEnv:
 
     def tasks(self):
         return [self.task] * self.L
+
+    def text_contexts(self, lanes):
+        from crafter_balrog_text import frame_info, relative_frame
+        from prepare import ACHIEVEMENT_IDS, describe
+
+        contexts = np.zeros((len(lanes), 66), dtype=np.int32)
+        for i, lane in enumerate(lanes):
+            env = self.envs[lane]
+            player = env._player
+            observed = frame_info(env, dict(inventory=player.inventory, player_pos=player.pos, semantic=env._sem_view()))
+            observed.update(
+                daylight=env._world.daylight,
+                ripe_plants=[obj.pos for obj in env._world.objects
+                             if isinstance(obj, self.crafter.objects.Plant) and obj.ripe],
+            )
+            contexts[i, :-1] = describe(relative_frame(observed)[0])[0]
+            contexts[i, -1] = sum(1 << ACHIEVEMENT_IDS[name] for name in self.unlocked[lane])
+        return contexts
 
     def step(self, lanes, actions):
         out = []
@@ -193,6 +211,10 @@ class CraftextPlanVectorAgentLoopWorker(CraftextVectorAgentLoopWorker):
         super().__init__(*args, **kwargs)
         cfg = self.config.get("craftext", {})
         self.game = str(cfg.get("game", "crafter"))
+        self.dreamer_text = bool(cfg.get("dreamer_text", False))
+        self.phasic_bc = int(cfg.get("phasic_every", 0)) > 0
+        if self.dreamer_text and self.game != "crafter":
+            raise ValueError("Dreamer text conditioning requires Crafter")
         self.dreamer_socket = str(cfg.get("dreamer_socket"))
         self.n_plans = int(cfg.get("n_plans", 8))
         self.plan_len = int(cfg.get("plan_len", 16))
@@ -273,9 +295,10 @@ class CraftextPlanVectorAgentLoopWorker(CraftextVectorAgentLoopWorker):
                                       logprobs=list(res.log_probs) if res.log_probs else None, reward=sc[n],
                                       window=windows[lane], parsed=parsed[j * self.n_plans + n], chosen=float(n == best)))
         outs = await asyncio.to_thread(env.step, lanes, acts)
+        contexts = env.text_contexts(lanes) if self.dreamer_text else None
         t3 = _time.time()
         new_w = await asyncio.to_thread(client.step, [l - off for l in lanes], acts, [env.frames[l] for l in lanes],
-                                        [o[0] for o in outs], [o[3] for o in outs])
+                                        [o[0] for o in outs], [o[3] for o in outs], contexts)
         for i, l in enumerate(lanes):
             windows[l] = new_w[i]
         if timing is not None:
@@ -306,6 +329,10 @@ class CraftextPlanVectorAgentLoopWorker(CraftextVectorAgentLoopWorker):
         response_ids = torch.tensor(it["response_ids"], dtype=torch.int64)
         input_ids = torch.cat([prompt_ids, response_ids], 0)
         field["loss_mask"] = field["response_mask"]
+        if self.phasic_bc:
+            from craftext_integration.phasic_actor import text_roles
+
+            field["crafter_text_roles"] = text_roles(self.tokenizer, it["response_ids"])
         field["input_ids"] = input_ids
         field["position_ids"] = compute_position_id_with_mask(torch.ones_like(input_ids).unsqueeze(0)).squeeze(0)
         field["multi_modal_inputs"] = {"pixel_values": torch.from_numpy(np.asarray(it["window"], np.float32).copy()).unsqueeze(0)}
@@ -334,7 +361,9 @@ class CraftextPlanVectorAgentLoopWorker(CraftextVectorAgentLoopWorker):
             for lanes in self._chunks(L):
                 c = await asyncio.to_thread(DreamerClient, self.dreamer_socket)
                 clients.append(c)
-                w = await asyncio.to_thread(c.first, [env.frames[l] for l in lanes], [tasks[l] for l in lanes], learn)
+                contexts = env.text_contexts(lanes) if self.dreamer_text else None
+                w = await asyncio.to_thread(c.first, [env.frames[l] for l in lanes], [tasks[l] for l in lanes],
+                                            learn, contexts)
                 for i, l in enumerate(lanes):
                     windows[l] = np.asarray(w[i])
                 chunks.append(dict(lanes=lanes, off=lanes[0], client=c))
@@ -362,7 +391,8 @@ class CraftextPlanVectorAgentLoopWorker(CraftextVectorAgentLoopWorker):
                     for l in active:
                         stats[l] = env.episode_stats(l)
                     w = await asyncio.to_thread(ch["client"].reset, [l - ch["off"] for l in ch["lanes"]],
-                                                [env.frames[l] for l in ch["lanes"]], [tasks[l] for l in ch["lanes"]])
+                                                [env.frames[l] for l in ch["lanes"]], [tasks[l] for l in ch["lanes"]],
+                                                env.text_contexts(ch["lanes"]) if self.dreamer_text else None)
                     for i, l in enumerate(ch["lanes"]):
                         w_last[l] = np.asarray(w[i])
 
@@ -419,7 +449,8 @@ class CraftextPlanVectorAgentLoopWorker(CraftextVectorAgentLoopWorker):
                             for l in ended:
                                 tasks[l] = now[l]
                             w = await asyncio.to_thread(ch["client"].reset, [l - ch["off"] for l in ended],
-                                                        [env.frames[l] for l in ended], [tasks[l] for l in ended])
+                                                        [env.frames[l] for l in ended], [tasks[l] for l in ended],
+                                                        env.text_contexts(ended) if self.dreamer_text else None)
                             for i, l in enumerate(ended):
                                 windows[l] = np.asarray(w[i])
 

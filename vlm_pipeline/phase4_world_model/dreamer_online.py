@@ -1,10 +1,12 @@
 """Update the Dreamer scorer from real Crafter transitions between veRL rollouts."""
 
+import json
 import os
 from collections import deque
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -38,6 +40,53 @@ class OnlineDreamer:
         self.critic_params = list(service.critics[0].parameters())
         service.critics[0].requires_grad_(True)
         self.critic_opt = torch.optim.AdamW(self.critic_params, lr=service.a.critic_lr)
+        self.teacher_data = None
+
+    def teacher_critic(self, train_dir, latent_file, batches):
+        """Apply the Stage 1 return target to the critic on the teacher examples, with Dreamer frozen."""
+        if self.teacher_data is None:
+            root = Path(train_dir)
+            manifest = json.loads((root / "manifest.json").read_text())
+            rewards = np.load(root / "rewards.npy", mmap_mode="r")
+            terminal = np.load(root / "terminal_in.npy", mmap_mode="r")
+            first = np.empty(len(rewards), dtype=np.int64)
+            returns = np.zeros(len(rewards), dtype=np.float32)
+            valid = np.zeros(len(rewards), dtype=np.bool_)
+            gamma = self.service.a.gamma
+            for start, size in zip(manifest["starts"], manifest["lengths"], strict=True):
+                end = start + size
+                first[start:end] = start
+                cumulative = 0.0
+                for row in range(end - 2, start - 1, -1):
+                    cumulative = float(rewards[row]) + gamma * cumulative
+                    returns[row] = cumulative
+                valid[start:(end - 1 if terminal[end - 1] else max(start, end - 300))] = True
+            latents = torch.load(latent_file, map_location="cpu", mmap=True, weights_only=True)
+            if len(latents) != len(rewards):
+                raise ValueError("Crafter teacher latent cache and returns are not aligned")
+            self.teacher_data = latents, first, returns, valid
+        latents, first, returns, valid = self.teacher_data
+        s = self.service
+        total, updates = 0.0, 0
+        for rows in batches:
+            rows = np.asarray(rows, dtype=np.int64)
+            rows = rows[valid[rows]]
+            if not len(rows):
+                continue
+            indices = np.maximum(rows[:, None] - np.arange(3, -1, -1), first[rows, None])
+            windows = latents[indices].to(s.dev, dtype=torch.float32)
+            target = torch.from_numpy(returns[rows]).to(s.dev)
+            task = torch.zeros(len(rows), dtype=torch.long, device=s.dev)
+            self.critic_opt.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                prediction = s._critic_out(s.critics[0], windows, task)
+                loss = s.critics[0].value_head.loss(prediction, target) if s.hl else F.mse_loss(prediction, target)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.critic_params, 1., error_if_nonfinite=True)
+            self.critic_opt.step()
+            total += float(loss.detach())
+            updates += 1
+        return {"aux/critic_loss": total / max(updates, 1), "aux/critic_updates": updates}
 
     def add(self, frames, actions, reward, end, task):
         self.add_batch([(frames, actions, reward, end, task)])
@@ -46,8 +95,11 @@ class OnlineDreamer:
         # Eight frames give five consecutive four-frame encodings. Keep pixels on
         # host RAM so every replay sample can be encoded under the current tokenizer.
         clips = torch.stack([torch.stack(frames) for frames, *_ in samples]).cpu()
-        self.replay.extend((clip.clone(), tuple(actions), reward, end == "terminal", task)
-                           for clip, (_, actions, reward, end, task) in zip(clips, samples, strict=True))
+        for clip, (_, actions, reward, end, task, *context) in zip(clips, samples, strict=True):
+            row = (clip.clone(), tuple(actions), reward, end == "terminal", task)
+            if context:
+                row += (torch.as_tensor(context[0], dtype=torch.int32).clone(),)
+            self.replay.append(row)
 
     def update(self):
         s = self.service
@@ -57,7 +109,9 @@ class OnlineDreamer:
         totals = {}
         for _ in range(s.a.world_ft_steps):
             picks = torch.randint(len(self.replay), (s.a.world_batch,)).tolist()
-            frame_rows, action_rows, rewards, terminal, tasks = zip(*(self.replay[i] for i in picks))
+            rows = [self.replay[i] for i in picks]
+            frame_rows, action_rows, rewards, terminal, tasks = zip(*(row[:5] for row in rows), strict=True)
+            contexts = torch.stack([row[5] for row in rows]).to(s.dev) if s.conditioned else None
             frames = torch.stack(frame_rows).to(s.dev)
             acts = torch.tensor(action_rows, device=s.dev)
             reward = torch.tensor(rewards, device=s.dev)
@@ -81,12 +135,16 @@ class OnlineDreamer:
                 sentinel = F.one_hot(torch.full_like(acts[:, :1], 17), 18).float()
                 aligned = torch.cat([sentinel, seq], dim=1)
                 old_z, new_z = z[:, :-1], z[:, 1:]
+                do_sched = float(torch.rand(())) < self.objective.get("sched_sample_prob", 0)
+                dynamics = s.dyn
+                if contexts is not None:
+                    dynamics = s.bind_text(s.dyn, s.prior_text(contexts[:, 1:], scheduled_target=3 if do_sched else None))
                 dyn_terms, _ = self.dynamics_loss(
-                    s.dyn, new_z, torch.cat([sentinel, seq[:, 1:]], dim=1),
+                    dynamics, new_z, torch.cat([sentinel, seq[:, 1:]], dim=1),
                     p=3, k_max=s.k_max, K=self.model_cfg["K"], tau_ctx=s.tau_ctx,
                     ctx_noise_min=self.objective.get("ctx_noise_min") or None,
                     ctx_noise_max=self.objective.get("ctx_noise_max") or None,
-                    do_sched=float(torch.rand(())) < self.objective.get("sched_sample_prob", 0),
+                    do_sched=do_sched,
                     bootstrap_frac=float(self.objective.get("bootstrap_frac", 0) or 0),
                 )
                 prediction = sum(t for t in dyn_terms.values() if t is not None)
@@ -95,12 +153,13 @@ class OnlineDreamer:
                 sig = torch.full_like(acts, min(round((1 - s.tau_ctx) * s.k_max), s.k_max))
                 tokens = s.heads.tokens(step.shape, task_ids=head_task[:, None].expand_as(step), device=s.dev)
 
-                def features(latents, actions):
-                    out = s.dyn(actions, step, sig, (1 - s.tau_ctx) * latents, agent_tokens=tokens)
+                def features(latents, actions, context):
+                    model = s.dyn if context is None else s.bind_text(s.dyn, s.prior_text(context))
+                    out = model(actions, step, sig, (1 - s.tau_ctx) * latents, agent_tokens=tokens)
                     return s.flatten_agent_out(out[-1][:, -1].float())
 
-                before = features(old_z, aligned[:, :4])
-                after = features(new_z, torch.cat([sentinel, seq[:, 1:]], dim=1))
+                before = features(old_z, aligned[:, :4], None if contexts is None else contexts[:, :-1])
+                after = features(new_z, torch.cat([sentinel, seq[:, 1:]], dim=1), None if contexts is None else contexts[:, 1:])
                 reward_loss = s.heads.reward.loss(s.heads.reward.at(after, 0), reward)
                 cont_loss = reward_loss.new_zeros(())
                 if s.cont:

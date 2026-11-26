@@ -1579,6 +1579,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
             model_output = self.prepare_model_outputs(
                 output=raw_output, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function
             )
+            phase = getattr(self, "crafter_phasic", None)
+            if phase is not None and not forward_only:
+                model_output["crafter_phase_kl_sum"] = phase.kl(raw_output.logits, model_inputs, micro_batch)
 
             if loss_function is not None:
                 loss, metrics = loss_function(
