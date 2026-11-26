@@ -83,10 +83,15 @@ class PhasicActor:
         rows, tokens = mask.nonzero(as_tuple=True)
         if rows.numel() == 0:
             return logits[rows, tokens].sum()
-        positions = data["prompts"].offsets().diff()[rows] + tokens - 1
+        prompts = data["prompts"]
+        prefix_lengths = prompts.offsets().diff()[rows] if prompts.is_nested else prompts.shape[1]
+        positions = prefix_lengths + tokens - 1
         anchor = self.plan_anchor if auxiliary else self.anchor
+        # Multimodal inputs come from non-tensor batch metadata and can still be on the CPU.
+        anchor_inputs = {key: value.to(logits.device) if torch.is_tensor(value) else value
+                         for key, value in inputs.items()}
         with torch.no_grad():
-            reference = anchor(**inputs, use_cache=False).logits[rows, positions]
+            reference = anchor(**anchor_inputs, use_cache=False).logits[rows, positions]
         return topk_forward_kl(reference, logits[rows, positions]).sum()
 
     def adapt(self, observation):
