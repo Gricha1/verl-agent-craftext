@@ -7,6 +7,7 @@ phase4="$phase3/../phase4_world_model"
 export PYTHONPATH="$phase3:$phase3/craftext_integration/vllm_plugin_site:${PYTHONPATH:-}"
 export D_CRAFTER_TEXT=true PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 case "${1:-smoke}" in
     smoke)
