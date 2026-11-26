@@ -139,6 +139,7 @@ def main():
     p.add_argument("--val", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--from-run", default="")
+    p.add_argument("--resume-checkpoint", type=Path, help="resume a checkpoint from this Stage 1 trainer")
     p.add_argument("--repo", default="/w/repo")
     p.add_argument("--readout", type=int, default=64)
     p.add_argument("--batch", type=int, default=64)
@@ -167,6 +168,8 @@ def main():
                    "with an HL-Gauss value head, trained on the value targets only (cross-entropy), as the ZeroHero critic")
     p.add_argument("--dreamer-h", default="", help="dir with h_train.pt / h_val.pt (cache_dreamer_h.py): Dreamer 4 h_t tokens")
     a = p.parse_args()
+    if a.resume_checkpoint and (a.from_run or a.critic_from):
+        p.error("--resume-checkpoint is for the joint Stage 1 trainer")
     if a.value_gae_lambda is not None:
         if not 0 <= a.value_gae_lambda <= 1 or not 1 <= a.value_gae_horizon <= a.value_horizon:
             p.error("GAE requires lambda in [0, 1] and a horizon within the valid reward window")
@@ -180,7 +183,8 @@ def main():
     from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
 
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    (out / "args.json").write_text(json.dumps(vars(a), indent=1))
+    saved_args = {**vars(a), "resume_checkpoint": str(a.resume_checkpoint) if a.resume_checkpoint else ""}
+    (out / "args.json").write_text(json.dumps(saved_args, indent=1))
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = torch.device("cuda")
     tok = FrozenTokenizer(a.tok, history=4, device=device)
@@ -504,9 +508,24 @@ def main():
 
     ema = {}
     step, t0 = 0, time.time()
+    start_step = step
     run = {k: 0.0 for k in ("rec", "text", "val")}
     model.train()
     best = None
+    if a.resume_checkpoint:
+        state = torch.load(a.resume_checkpoint, map_location="cpu", weights_only=False)
+        step = start_step = int(state["step"])
+        if not 0 <= step < a.steps:
+            raise ValueError(f"Checkpoint step {step} is outside the requested training schedule")
+        if state["tasks"] != tasks:
+            raise ValueError("Checkpoint task definitions differ")
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["optimizer"])
+        ema, best = dict(state["loss_ema"]), state["best"]
+        torch.set_rng_state(state["torch_rng"])
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
+        np.random.set_state(state["numpy_rng"])
+        print(f"Stage 1 restored full training state at step {step}", flush=True)
     while step < a.steps:
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
@@ -536,18 +555,26 @@ def main():
         opt.step(); step += 1
         if step % 100 == 0:
             print(f"step {step} rec {run['rec']/100:.5f} text_ce {run['text']/100:.4f} val_mse {run['val']/100:.5f} "
-                  f"lr {lr_at(step):.2e} gnorm {gn.item():.2f} {step/(time.time()-t0):.2f} it/s", flush=True)
+                  f"lr {lr_at(step):.2e} gnorm {gn.item():.2f} {(step-start_step)/(time.time()-t0):.2f} it/s", flush=True)
             run = {k: 0.0 for k in run}
         if step % a.eval_every == 0 or step == a.steps:
             res = evaluate(step)
             log.write(json.dumps(res) + "\n"); log.flush()
             print("[val]", json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in res.items()})[:1500], flush=True)
-            state = dict(model=model.state_dict(), step=step, args=vars(a), val=res, tasks=tasks)
-            torch.save(state, out / "latest.pt")
+            is_best = best is None or res["text_nll"] < best
+            if is_best:
+                best = res["text_nll"]
+            state = dict(model=model.state_dict(), step=step, args=saved_args, val=res, tasks=tasks,
+                         optimizer=opt.state_dict(), loss_ema=ema, best=best, torch_rng=torch.get_rng_state(),
+                         cuda_rng=torch.cuda.get_rng_state(device), numpy_rng=np.random.get_state())
             (out / "checkpoints").mkdir(exist_ok=True)
-            torch.save(state, out / "checkpoints" / f"step_{step:06d}.pt")
-            if best is None or res["text_nll"] < best:
-                best = res["text_nll"]; torch.save(state, out / "best.pt")
+            targets = [out / "checkpoints" / f"step_{step:06d}.pt", out / "latest.pt"]
+            if is_best:
+                targets.append(out / "best.pt")
+            for path in targets:
+                temporary = path.with_suffix(".tmp")
+                torch.save(state, temporary)
+                temporary.replace(path)
     print("TRAIN_DONE", step, flush=True)
 
 
