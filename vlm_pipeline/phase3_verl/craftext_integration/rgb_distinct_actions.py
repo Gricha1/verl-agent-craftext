@@ -129,7 +129,7 @@ def distinct_proposals(learner, images, raw_groups, rng, args):
         plan = parsed[:HORIZON] if parsed and parsed[0] == action else (action,)
         candidates.append((response, plan))
     return [candidates[i:i + PLANS] for i in range(0, len(candidates), PLANS)], dict(
-        prefixes=prefixes, actions=chosen, allowed=allowed, behavior_logp=logp,
+        prefixes=prefixes, actions=chosen, allowed=allowed, behavior_logp=logp, behavior_weights=weights,
     )
 
 
@@ -142,5 +142,6 @@ def pack_action_groups(frames, samples, advantages, device):
         "response_mask": torch.ones_like(advantages, dtype=torch.bool, device=device),
         "pixel_values": torch.as_tensor(np.stack(frames), device=device),
         "advantages": advantages.to(device),
-        **{key: torch.cat([sample[key] for sample in samples]) for key in ("actions", "allowed", "behavior_logp")},
+        **{key: torch.cat([sample[key] for sample in samples])
+           for key in ("actions", "allowed", "behavior_logp", "behavior_weights")},
     })

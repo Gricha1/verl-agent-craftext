@@ -58,17 +58,18 @@ def decode_compact(model, h, past, mask, rng, max_tokens):
 
 
 @torch.inference_mode()
-def sample_plans(model, windows, pre, post, text, rng, chunk, max_tokens, *, keep_tokens=False, compact_eos=False):
+def sample_plans(model, windows, pre, post, text, rng, chunk, max_tokens, *, keep_tokens=False, compact_eos=False,
+                 plans_per_state=PLANS):
     answers = []
-    for batch in windows.split(chunk // PLANS):
+    for batch in windows.split(chunk // plans_per_state):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             emb, mask, _ = model.prefix(batch, pre, post.expand(len(batch), -1),
                                         torch.ones_like(post).expand(len(batch), -1))
             out = model.backbone(inputs_embeds=emb, attention_mask=mask, use_cache=True)
-            h = out.last_hidden_state[:, -1].repeat_interleave(PLANS, dim=0)
+            h = out.last_hidden_state[:, -1].repeat_interleave(plans_per_state, dim=0)
             past = out.past_key_values
-            past.batch_repeat_interleave(PLANS)
-            mask = mask.repeat_interleave(PLANS, dim=0)
+            past.batch_repeat_interleave(plans_per_state)
+            mask = mask.repeat_interleave(plans_per_state, dim=0)
             if compact_eos:
                 sampled = decode_compact(model, h, past, mask, rng, max_tokens)
             else:
@@ -91,7 +92,7 @@ def sample_plans(model, windows, pre, post, text, rng, chunk, max_tokens, *, kee
             stop = row.index(EOS) if EOS in row else len(row)
             plan = tuple(action for action in (parse_plan(text.decode(row[:stop])) or ()) if action is not None)[:HORIZON]
             answers.append((row[:stop + 1], plan) if keep_tokens else plan)
-    return [answers[i:i + PLANS] for i in range(0, len(answers), PLANS)]
+    return [answers[i:i + plans_per_state] for i in range(0, len(answers), plans_per_state)]
 
 
 def roll_out(world, history, plans, gamma):

@@ -6,7 +6,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from eval_slm_rgb_env import complete_plan, end_values, sample_plans
+from eval_slm_rgb_env import PLANS, complete_plan, end_values, sample_plans
 from slm_plan_text import NAMES
 
 
@@ -39,16 +39,19 @@ class RGBReplanner:
         for seed in seeds:
             tails.pop(seed, None)
 
-    def propose(self, learner, histories, rng, args, timings):
+    def propose(self, learner, histories, rng, args, timings, *, measure_raw=False):
         images = torch.as_tensor(np.stack(list(histories.values())), device="cuda")
         groups = sample_plans(learner.actor_critic, images, learner.pre, learner.post, learner.tokenizer,
-                              rng, args.chunk, args.max_tokens, keep_tokens=True)
+                              rng, args.chunk, args.max_tokens, keep_tokens=True,
+                              plans_per_state=1 if self.mode == "distinct_first" and not measure_raw else PLANS)
         if self.mode != "distinct_first":
             return dict(zip(histories, groups, strict=True)), None
         from .rgb_distinct_actions import distinct_proposals
 
-        timings["raw_do_candidates"] += sum(bool(p) and p[0] == NAMES.index("Do") for group in groups for _, p in group)
-        timings["raw_valid_candidates"] += sum(bool(p) for group in groups for _, p in group)
+        if measure_raw:
+            timings["raw_candidates"] += sum(len(group) for group in groups)
+            timings["raw_do_candidates"] += sum(bool(p) and p[0] == NAMES.index("Do") for group in groups for _, p in group)
+            timings["raw_valid_candidates"] += sum(bool(p) for group in groups for _, p in group)
         proposed, policy = distinct_proposals(learner, images, groups, rng, args)
         return dict(zip(histories, proposed, strict=True)), policy
 
@@ -123,7 +126,7 @@ class RGBReplanner:
     @torch.inference_mode()
     def step(self, learner, histories, request, rng, args, timings, training_sample):
         start = perf_counter()
-        groups, policy = self.propose(learner, histories, rng, args, timings)
+        groups, policy = self.propose(learner, histories, rng, args, timings, measure_raw=training_sample)
         if training_sample and self.mode == "carry":
             self.resample_first(learner, histories, groups, rng, args, timings)
         timings["generation"] += perf_counter() - start
@@ -147,6 +150,7 @@ class RGBReplanner:
                 self.action_samples.append(policy)
         start = perf_counter()
         outcomes = request("step", {seed: p[0] for seed, p in selected.items()})
+        timings["executed_do"] += sum(p[0] == NAMES.index("Do") for p in selected.values())
         timings["value_and_env"] += perf_counter() - start
         if self.mode == "carry":
             for seed, winner in selected.items():

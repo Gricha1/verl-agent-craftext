@@ -43,18 +43,19 @@ def pad_responses(frames, responses, tokenizer):
                       pixel_values=torch.as_tensor(np.asarray(frames)).cuda())
 
 
-def continuation_span(tokenizer, tokens):
-    """Mark scored suffix tokens, including the decision to close a short plan."""
+def action_spans(tokenizer, tokens):
+    """Locate the first action and the scored continuation in a plan response."""
     def decode(prefix):
         return tokenizer.decode(prefix, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
     answer = decode(tokens)
     plan = re.search(r"<plan>(.*?)</plan>", answer, re.S)
     if plan is None:
-        return 0, 0
+        return 0, 0, 0
     actions = [part for part in re.finditer(r"[^,]+", plan[1]) if part[0].strip() in NAMES]
     if not actions:
-        return 0, 0
+        return 0, 0, 0
+    first = plan.start(1) + actions[0].start()
     start = plan.start(1) + actions[0].end() if len(actions) > 1 else plan.end(1)
     stop = plan.start(1) + actions[HORIZON - 1].end() if len(actions) >= HORIZON else plan.end()
 
@@ -68,7 +69,7 @@ def continuation_span(tokenizer, tokens):
                 hi = mid
         return lo
 
-    return boundary(start), boundary(stop)
+    return boundary(first), boundary(start), boundary(stop)
 
 
 class RGBLearner(PhasicGroupLearner):
@@ -94,27 +95,33 @@ class RGBLearner(PhasicGroupLearner):
     def log_probs(self, model, batch, entropy=False):
         if not hasattr(batch, "actions"):
             return super().log_probs(model, batch, entropy)
-        logp = self.categorical_log_probs(model, batch)
         if entropy:
+            logp = conditional_log_probs(batch.behavior_weights, batch.allowed)
             ent = -(logp.exp() * logp.masked_fill(~batch.allowed, 0)).sum(-1)
             return batch.behavior_logp, ent
+        logp = self.categorical_log_probs(model, batch)
         return logp.gather(-1, batch.actions[..., None]).squeeze(-1)
 
     def _calculate_losses(self, mb, num_invalids):
         if not hasattr(mb, "actions"):
             return super()._calculate_losses(mb, num_invalids)
         logp = self.categorical_log_probs(self.actor_critic, mb)
-        with torch.no_grad():
-            reference = self.categorical_log_probs(self.reference, mb)
-        delta = reference.masked_fill(~mb.allowed, 0) - logp.masked_fill(~mb.allowed, 0)
-        kl = (reference.exp() * delta).sum(-1).mean()
+        previous = conditional_log_probs(mb.behavior_weights, mb.allowed)
+        delta = previous.masked_fill(~mb.allowed, 0) - logp.masked_fill(~mb.allowed, 0)
+        action_kl = (previous.exp() * delta).sum(-1).detach()
+        text_batch = SimpleNamespace(pixel_values=mb.pixel_values, input_ids=mb.reason_ids,
+                                     response_mask=mb.reason_present)
+        with self.autocast():
+            logits, _ = self.forward_responses(self.actor_critic, text_batch)
+            text_kl = masked_kl(self.reference, text_batch, logits, mb.reason_mask, self.forward_responses)
         taken = logp.gather(-1, mb.actions[..., None]).flatten()[:, None]
-        pg, old_kl, clip_fraction = policy_terms(
+        pg, _, clip_fraction = policy_terms(
             taken, mb.old_log_probs.flatten()[:, None], mb.advantages.flatten(), mb.response_mask.flatten()[:, None],
         )
-        self.observed_kl.append(torch.stack((kl.detach() * taken.numel(), kl.new_tensor(taken.numel()))))
-        return None, pg, 0.0, old_kl, self.text_kl_beta * kl, 0.0, {
-            "clip_fraction": clip_fraction, "reference_kl": kl.detach(),
+        tokens = mb.reason_mask.sum()
+        self.observed_kl.append(torch.stack((text_kl.detach() * tokens, tokens.float())))
+        return None, pg, 0.0, action_kl.flatten(), self.text_kl_beta * text_kl, 0.0, {
+            "clip_fraction": clip_fraction, "reference_kl": text_kl.detach(),
         }
 
     def fit_value(self, frames, targets):
@@ -351,6 +358,8 @@ def collect(learner, histories, request, rng, args, gamma, episode_steps, dreame
                 episode_steps[seed] = 0
                 resets[seed] = None
         reward_steps.append([item[1] for item in outcomes.values()])
+        if replanner is not None:
+            timings["executed_reward"] += sum(item[1] for item in outcomes.values())
         if gae_lambda is not None:
             next_windows.extend(item[0] for item in outcomes.values())
         end_frames = [item[0] for seed, item in outcomes.items() if seed in resets and not item[3]]
@@ -472,7 +481,7 @@ def run(args, checkpoint, histories, request, validation):
         settings.pop("replan_mode")
     else:
         settings.update(advantage_horizon=2, advantage_bootstrap="real_replanning_value", replan_gamma=args.replan_gamma,
-                        carry_previous_plan=args.replan_mode == "carry", masked_first_action_kl=action_only)
+                        carry_previous_plan=args.replan_mode == "carry", masked_behavior_kl=action_only)
     for key in ("compact_eos", "shared_prefix_rollouts"):
         if not settings[key]:
             settings.pop(key)
@@ -575,9 +584,18 @@ def run(args, checkpoint, histories, request, validation):
                 scores, all_plans, format_penalty=args.format_penalty, std_floor=args.std_floor,
                 score_continuations=args.continuation_advantage)
             if not action_only:
-                token_counts = batch["response_mask"].sum(dim=1).clamp_min(1)
-                batch["policy_weights"] = ((weights.flatten().cuda() / token_counts)[:, None]
-                                           .expand_as(batch["response_mask"]).contiguous())
+                if args.replan_mode == "carry":
+                    spans = [action_spans(learner.tokenizer, tokens) for tokens in responses]
+                    action_weights = torch.zeros(batch["response_mask"].shape, dtype=torch.float32)
+                    for index, (weight, valid, span) in enumerate(zip(weights.flatten().tolist(), parsed, spans, strict=True)):
+                        first, end = span[:2] if valid else (0, len(responses[index]))
+                        if end > first:
+                            action_weights[index, first:end] = weight / (end - first)
+                    batch["policy_weights"] = action_weights.cuda()
+                else:
+                    token_counts = batch["response_mask"].sum(dim=1).clamp_min(1)
+                    batch["policy_weights"] = ((weights.flatten().cuda() / token_counts)[:, None]
+                                               .expand_as(batch["response_mask"]).contiguous())
             returns = torch.tensor(all_returns, dtype=torch.float32)
             valid_count = parsed_groups.sum().clamp_min(1)
             extra_metrics = dict(
@@ -596,7 +614,8 @@ def run(args, checkpoint, histories, request, validation):
                 suffix_weights = torch.zeros(batch["response_mask"].shape, dtype=torch.float32)
                 for index, weight in enumerate(tail_weights.flatten().tolist()):
                     if weight:
-                        suffix_start, suffix_end = continuation_span(learner.tokenizer, responses[index])
+                        _, suffix_start, suffix_end = (spans[index] if args.replan_mode == "carry"
+                                                     else action_spans(learner.tokenizer, responses[index]))
                         if suffix_end > suffix_start:
                             suffix_weights[index, suffix_start:suffix_end] = weight / (suffix_end - suffix_start)
                 batch["continuation_weights"] = suffix_weights.cuda()
@@ -610,17 +629,25 @@ def run(args, checkpoint, histories, request, validation):
         actor_start = perf_counter()
         if action_only:
             batch = pack_action_groups(value_frames, replanner.action_samples, adv, learner.device)
+            reason = pad_responses(value_frames, [ids for sample in replanner.action_samples for ids in sample["prefixes"]],
+                                   learner.tokenizer)
+            batch["reason_ids"] = reason["input_ids"]
+            batch["reason_present"] = reason["response_mask"]
+            batch["reason_mask"] = reason["text_mask"] & reason["response_mask"]
             learner.batch_size = args.minibatch // PLANS
             try:
                 actor_metrics = learner.train_groups(batch, args.envs * args.rollout_steps)
             finally:
                 learner.batch_size = args.minibatch
-            actor_metrics["actor/action_kl"] = actor_metrics.pop("actor/text_kl")
-            actor_metrics["actor/action_kl_beta"] = actor_metrics.pop("actor/text_kl_beta")
+            actor_metrics["actor/action_kl"] = actor_metrics["kl_old_mean"]
             extra_metrics["raw_do_rate"] = timing["raw_do_candidates"] / max(timing["raw_valid_candidates"], 1)
+            extra_metrics["raw_parse_rate"] = timing["raw_valid_candidates"] / max(timing["raw_candidates"], 1)
         else:
             batch["advantages"] = adv.flatten().cuda()
             actor_metrics = learner.train_groups(batch, args.envs * args.rollout_steps)
+        if replanner is not None:
+            extra_metrics["executed_mean_reward"] = timing.pop("executed_reward") / (args.envs * args.rollout_steps)
+            extra_metrics["executed_do_rate"] = timing["executed_do"] / (args.envs * args.rollout_steps)
         actor_seconds = perf_counter() - actor_start
         del batch, policy_frames, responses
         value_start = perf_counter()
