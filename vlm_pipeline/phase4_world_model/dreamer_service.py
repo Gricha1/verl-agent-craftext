@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -25,6 +26,23 @@ from multiprocessing.connection import Listener
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def decode_last_value_frames(codec, latents):
+    from dreamer4.models.tokenizer import unpatchify
+    from dreamer4.utils import unpack_spatial_to_bottleneck
+
+    needed = codec.history + 3
+    if latents.shape[1] < needed:
+        return codec.decode_latents(latents)[:, -4:]
+    tail = unpack_spatial_to_bottleneck(latents[:, -needed:].to(codec.device), k=codec.pack_k)
+    windows = tail.unfold(1, codec.history, 1).movedim(-1, 2)
+    windows = windows.reshape(-1, codec.history, *tail.shape[2:])
+    patches = codec.tok.decoder(windows)[:, -1]
+    patches = patches.reshape(latents.shape[0], 4, *patches.shape[-2:])
+    return unpatchify(patches, codec.H, codec.W, C=codec.C, patch_size=codec.patch_size).clamp(0, 1)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -71,6 +89,7 @@ class Service:
         self.term_bin = None if self.cont else terminal_bins(self.heads.reward, world.continues_from_reward, dev)
         man = world.dataset.manifest
         self.shared_rgb_critic = rgb_critic is not None
+        self.decode_value_tail = self.shared_rgb_critic and os.environ.get("RGB_DREAMER_TAIL_DECODE") == "1"
         self.critics = [rgb_critic] if self.shared_rgb_critic else []
         if self.shared_rgb_critic:
             text, self.tasks, plan = rgb_text, rgb_tasks, 16
@@ -115,6 +134,8 @@ class Service:
         print(json.dumps(dict(loaded=True, tasks=self.tasks, H=self.H, K=a.K, critics=len(self.critics),
                               critic_head="hl-gauss" if hasattr(self.critics[0].value_head, "logits") else "scalar",
                               cont=self.cont, crafter_text=self.conditioned)), flush=True)
+        if self.decode_value_tail:
+            print(json.dumps(dict(rgb_value_decode_frames=4, rgb_value_decode_batch=a.decode_chunk)), flush=True)
 
     # ---------------- the Stage-1 scorer (eval_slm_d4_env.py) ----------------
     def value_of(self, Z, gi):
@@ -244,7 +265,10 @@ class Service:
             for start in range(0, len(S), a.decode_chunk):
                 part = slice(start, start + a.decode_chunk)
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    images = self.tok.decode_latents(S[part])[:, -4:]
+                    if self.decode_value_tail:
+                        images = decode_last_value_frames(self.tok, S[part])
+                    else:
+                        images = self.tok.decode_latents(S[part])[:, -4:]
                 rgb = (images.float().permute(0, 1, 3, 4, 2).clamp(0, 1) * 255).round().to(torch.uint8)
                 values.append(self.value_of(rgb, g[part]))
             vl = torch.cat(values)
