@@ -456,7 +456,7 @@ def run(args, checkpoint, histories, request, validation):
                 all_plans.extend([plan for _, plan in group] for group in groups)
         scores = torch.tensor(all_scores, dtype=torch.float32)
         parsed_groups = torch.tensor(parsed, dtype=torch.bool).reshape_as(scores)
-        batch = pad_responses(policy_frames, responses, text)
+        batch = pad_responses(policy_frames, responses, learner.tokenizer)
         extra_metrics = {}
         if args.first_action_grpo:
             adv, weights, reward_std, distinct = first_action_advantages(
