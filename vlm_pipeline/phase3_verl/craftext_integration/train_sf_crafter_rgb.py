@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -238,13 +239,14 @@ def plan_step(learner, histories, request, rng, args, timings, *, training_sampl
     images = torch.as_tensor(np.stack([histories[seed] for seed in seeds])).cuda()
     start = perf_counter()
     groups = sample_plans(learner.actor_critic, images, learner.pre, learner.post, learner.tokenizer, rng,
-                          args.chunk, args.max_tokens, keep_tokens=True)
+                          args.chunk, args.max_tokens, keep_tokens=True, compact_eos=args.compact_eos)
     if args.first_action_grpo and training_sample:
         first_actions = [{plan[0] for _, plan in group if plan} for group in groups]
         retries = [index for index, actions in enumerate(first_actions) if len(actions) < 2]
         if retries:
             alternatives = sample_plans(learner.actor_critic, images[retries], learner.pre, learner.post,
-                                        learner.tokenizer, rng, args.chunk, args.max_tokens, keep_tokens=True)
+                                        learner.tokenizer, rng, args.chunk, args.max_tokens, keep_tokens=True,
+                                        compact_eos=args.compact_eos)
             timings["first_action_resampled_groups"] += len(retries)
             for index, proposals in zip(retries, alternatives, strict=True):
                 group, actions = groups[index], first_actions[index]
@@ -416,6 +418,9 @@ def run(args, checkpoint, histories, request, validation):
     rng = torch.Generator(device="cuda").manual_seed(42)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     settings.pop("evaluate_checkpoint")
+    for key in ("compact_eos", "shared_prefix_rollouts"):
+        if not settings[key]:
+            settings.pop(key)
     if not args.continuation_advantage:
         settings.pop("continuation_advantage")
     settings.update(norm_adv_by_std_in_grpo=True, plan_score="real_reward_plus_value", plans=PLANS,
@@ -438,11 +443,20 @@ def run(args, checkpoint, histories, request, validation):
     if args.profile:
         start = perf_counter()
         timing = Counter()
+        parsed = plans = 0
+        trajectory = sha256()
         for _ in range(args.rollout_steps):
-            _, _, _, outcomes = plan_step(learner, histories, request, rng, args, timing, dreamer=dreamer)
+            groups, _, _, outcomes = plan_step(learner, histories, request, rng, args, timing, dreamer=dreamer)
+            trajectory.update(json.dumps([[plan for _, plan in group] for group in groups]).encode())
+            trajectory.update(json.dumps([(seed, value[1], value[2], value[3])
+                                          for seed, value in outcomes.items()]).encode())
+            parsed += sum(bool(plan) for group in groups for _, plan in group)
+            plans += sum(len(group) for group in groups)
             histories.update({seed: values[0] for seed, values in outcomes.items()})
         log(args.output, profile=True, chunk=args.chunk, real_steps=len(histories) * args.rollout_steps,
-            seconds=perf_counter() - start, timing=timing, peak_gib=torch.cuda.max_memory_reserved() / 2**30)
+            seconds=perf_counter() - start, timing=timing, peak_gib=torch.cuda.max_memory_reserved() / 2**30,
+            parse_rate=parsed / plans, candidates=plans, trajectory_sha256=trajectory.hexdigest(),
+            compact_eos=args.compact_eos, shared_prefix_rollouts=args.shared_prefix_rollouts)
         return
     start_step = 0
     episode_steps = dict.fromkeys(histories, 0)
@@ -597,6 +611,8 @@ def main():
                             phasic_every=2, phasic_steps=64, phasic_batch=64, chunk=256).items():
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=value)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--compact-eos", action="store_true")
+    parser.add_argument("--shared-prefix-rollouts", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--first-action-grpo", action="store_true")
     parser.add_argument("--continuation-advantage", action="store_true")
@@ -624,6 +640,8 @@ def main():
     if args.continuation_advantage and not args.first_action_grpo:
         parser.error("Continuation advantage requires first-action GRPO")
     use_dreamer = bool(args.dreamer_heads)
+    if use_dreamer and args.shared_prefix_rollouts:
+        parser.error("Shared-prefix world rollouts are a Crafter variant")
     if use_dreamer and (not args.first_action_grpo or not args.dreamer_dyn or not args.dreamer_tok
                         or min(args.dreamer_chunk, args.dreamer_update_steps, args.dreamer_batch) < 1
                         or args.dreamer_batch > args.dreamer_buffer):
@@ -645,11 +663,13 @@ def main():
         return
     with ExitStack() as stack:
         histories, request = stack.enter_context(crafter_worlds(range(170000000, 170000000 + args.envs), args.workers,
-                                                               cfg["value_gamma"], replayable=True))
+                                                               cfg["value_gamma"], replayable=True,
+                                                               shared_prefixes=args.shared_prefix_rollouts))
         validation = None
         if not args.profile:
             _, validation = stack.enter_context(crafter_worlds(range(150000000, 150000000 + args.val_envs), args.workers,
-                                                              cfg["value_gamma"], replayable=True))
+                                                              cfg["value_gamma"], replayable=True,
+                                                              shared_prefixes=args.shared_prefix_rollouts))
         run(args, checkpoint, histories, request, validation)
 
 

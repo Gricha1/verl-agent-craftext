@@ -27,7 +27,38 @@ def complete_plan(plan):
 
 
 @torch.inference_mode()
-def sample_plans(model, windows, pre, post, text, rng, chunk, max_tokens, *, keep_tokens=False):
+def decode_compact(model, h, past, mask, rng, max_tokens):
+    """Free KV rows after EOS, retaining the original order and sampling shape."""
+    rows = torch.arange(len(h), device=h.device)
+    tokens = torch.full((len(h), max_tokens), EOS, dtype=torch.long, device=h.device)
+    full_probs = torch.empty((len(h), TOP_K), dtype=torch.float32, device=h.device)
+    done = torch.zeros(len(h), dtype=torch.bool, device=h.device)
+    for position in range(max_tokens):
+        logits, ids = model.lm_head(h).float().topk(TOP_K, dim=-1)
+        full_probs.index_copy_(0, rows, logits.softmax(-1))
+        choices = torch.multinomial(full_probs, 1, generator=rng).index_select(0, rows)
+        token = ids.gather(1, choices).masked_fill(done[:, None], EOS)
+        tokens[rows, position] = token[:, 0]
+        done |= token[:, 0] == EOS
+        if done.all():
+            return tokens[:, :position + 1]
+        if (position + 1) % 16 == 0:
+            keep = (~done).nonzero(as_tuple=True)[0]
+            if len(keep) * 4 <= len(rows) * 3:
+                past.batch_select_indices(keep)
+                rows = rows.index_select(0, keep)
+                mask = mask.index_select(0, keep)
+                token = token.index_select(0, keep)
+                done = done.index_select(0, keep)
+        mask = torch.cat((mask, torch.ones_like(token)), dim=1)
+        out = model.backbone(inputs_embeds=model.embed(token), attention_mask=mask,
+                             past_key_values=past, use_cache=True)
+        past, h = out.past_key_values, out.last_hidden_state[:, -1]
+    return tokens
+
+
+@torch.inference_mode()
+def sample_plans(model, windows, pre, post, text, rng, chunk, max_tokens, *, keep_tokens=False, compact_eos=False):
     answers = []
     for batch in windows.split(chunk // PLANS):
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -38,21 +69,25 @@ def sample_plans(model, windows, pre, post, text, rng, chunk, max_tokens, *, kee
             past = out.past_key_values
             past.batch_repeat_interleave(PLANS)
             mask = mask.repeat_interleave(PLANS, dim=0)
-            done = torch.zeros(len(h), dtype=torch.bool, device=h.device)
-            tokens = []
-            for _ in range(max_tokens):
-                logits, ids = model.lm_head(h).float().topk(TOP_K, dim=-1)
-                picked = torch.multinomial(logits.softmax(-1), 1, generator=rng)
-                token = ids.gather(1, picked).masked_fill(done[:, None], EOS)
-                tokens.append(token)
-                done |= token[:, 0] == EOS
-                if done.all():
-                    break
-                mask = torch.cat((mask, torch.ones_like(token)), dim=1)
-                out = model.backbone(inputs_embeds=model.embed(token), attention_mask=mask,
-                                     past_key_values=past, use_cache=True)
-                past, h = out.past_key_values, out.last_hidden_state[:, -1]
-        for row in torch.cat(tokens, dim=1).tolist():
+            if compact_eos:
+                sampled = decode_compact(model, h, past, mask, rng, max_tokens)
+            else:
+                done = torch.zeros(len(h), dtype=torch.bool, device=h.device)
+                tokens = []
+                for _ in range(max_tokens):
+                    logits, ids = model.lm_head(h).float().topk(TOP_K, dim=-1)
+                    picked = torch.multinomial(logits.softmax(-1), 1, generator=rng)
+                    token = ids.gather(1, picked).masked_fill(done[:, None], EOS)
+                    tokens.append(token)
+                    done |= token[:, 0] == EOS
+                    if done.all():
+                        break
+                    mask = torch.cat((mask, torch.ones_like(token)), dim=1)
+                    out = model.backbone(inputs_embeds=model.embed(token), attention_mask=mask,
+                                         past_key_values=past, use_cache=True)
+                    past, h = out.past_key_values, out.last_hidden_state[:, -1]
+                sampled = torch.cat(tokens, dim=1)
+        for row in sampled.tolist():
             stop = row.index(EOS) if EOS in row else len(row)
             plan = tuple(action for action in (parse_plan(text.decode(row[:stop])) or ()) if action is not None)[:HORIZON]
             answers.append((row[:stop + 1], plan) if keep_tokens else plan)
@@ -77,6 +112,44 @@ def roll_out(world, history, plans, gamma):
     return results
 
 
+def roll_out_shared_prefix(world, history, plans, gamma):
+    """Reuse common transitions in the replayable Crafter environment."""
+    ordered_plans = list(dict.fromkeys(plan for plan in plans if plan))
+    if not ordered_plans:
+        return {}
+    trie = {}
+    for plan in ordered_plans:
+        node = trie
+        for action in plan:
+            node = node.setdefault(action, {})
+        node[None] = plan
+    results = {}
+
+    def finish(node, total, discount):
+        for action, child in node.items():
+            if action is None:
+                results[child] = total, discount, None
+            else:
+                finish(child, total, discount)
+
+    def visit(node, branch, frames, total, discount):
+        plan = node.get(None)
+        if plan is not None:
+            results[plan] = total, discount, np.stack(frames)
+        children = [(action, child) for action, child in node.items() if action is not None]
+        for index, (action, child) in enumerate(children):
+            active = branch if index == len(children) - 1 else deepcopy(branch, {id(branch._textures): branch._textures})
+            frame, reward, done, _ = active.step(action)
+            score = total + discount * reward
+            if done:
+                finish(child, score, discount * gamma)
+            else:
+                visit(child, active, frames[1:] + [frame[:63, :63]], score, discount * gamma)
+
+    visit(trie, deepcopy(world, {id(world._textures): world._textures}), list(history), 0.0, 1.0)
+    return {plan: results[plan] for plan in ordered_plans}
+
+
 def dreamer_context(env):
     import crafter
     from crafter_balrog_text import frame_info, relative_frame
@@ -93,13 +166,14 @@ def dreamer_context(env):
     return packed
 
 
-def crafter_worker(connection, seeds, gamma, replayable):
+def crafter_worker(connection, seeds, gamma, replayable, shared_prefixes=False):
     import crafter
 
     if replayable:
         from crafter_state_bank import ReplayEnv, freeze, thaw
 
     env_type = ReplayEnv if replayable else crafter.Env
+    run_branches = roll_out_shared_prefix if shared_prefixes else roll_out
     worlds = {seed: env_type(size=(64, 64), seed=seed, length=10**9) for seed in seeds}
     if replayable:
         for world in worlds.values():
@@ -109,7 +183,7 @@ def crafter_worker(connection, seeds, gamma, replayable):
     while request := connection.recv():
         command, inputs = request
         if command == "score":
-            output = {seed: roll_out(worlds[seed], histories[seed], plans, gamma)
+            output = {seed: run_branches(worlds[seed], histories[seed], plans, gamma)
                       for seed, plans in inputs.items()}
         elif command == "context":
             output = {seed: dreamer_context(worlds[seed]) for seed in inputs}
@@ -140,14 +214,17 @@ def crafter_worker(connection, seeds, gamma, replayable):
 
 
 @contextmanager
-def crafter_worlds(seeds, workers, gamma, *, replayable=False):
+def crafter_worlds(seeds, workers, gamma, *, replayable=False, shared_prefixes=False):
     # Fork before CUDA is initialized. Workers only run CPU Crafter.
+    if shared_prefixes and not replayable:
+        raise ValueError("Shared prefixes require replayable Crafter")
     ctx = get_context("fork")
     processes, clients = [], []
     try:
         for group in np.array_split(list(seeds), min(workers, len(seeds))):
             parent, child = ctx.Pipe()
-            process = ctx.Process(target=crafter_worker, args=(child, group.tolist(), gamma, replayable), daemon=True)
+            process = ctx.Process(target=crafter_worker, args=(child, group.tolist(), gamma, replayable, shared_prefixes),
+                                  daemon=True)
             process.start()
             child.close()
             processes.append(process)
