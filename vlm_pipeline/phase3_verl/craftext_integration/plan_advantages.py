@@ -9,35 +9,43 @@ from torch.nn.utils.rnn import pad_sequence
 PLAN_FORMAT_ADVANTAGE = 0.25
 
 
-def first_action_advantages(scores, plans, *, format_penalty, std_floor):
-    """Weight unique first actions equally and exclude duplicate branches from their scores."""
+def first_action_advantages(scores, plans, *, format_penalty, std_floor, score_continuations=False):
+    """Compare first actions across groups and distinct continuations within each group."""
     advantages = torch.zeros_like(scores)
     response_weights = torch.zeros_like(scores)
+    continuation = torch.zeros_like(scores)
+    continuation_weights = torch.zeros_like(scores)
     score_std = scores.new_zeros(len(plans))
     distinct = []
     for index, group in enumerate(plans):
-        candidates = defaultdict(list)
+        candidates = defaultdict(lambda: defaultdict(list))
         for slot, plan in enumerate(group):
             if plan:
-                candidates[plan[0]].append(slot)
+                candidates[plan[0]][plan].append(slot)
             else:
                 advantages[index, slot] = -format_penalty
                 response_weights[index, slot] = 1.0
         distinct.append(len(candidates))
-        if len(candidates) < 2:
+        if not candidates:
             continue
-        action_scores = torch.stack([
-            scores[index, list({group[slot]: slot for slot in slots}.values())].mean()
-            for slots in candidates.values()
-        ])
-        std = action_scores.std()
-        score_std[index] = std
-        scaled = (action_scores - action_scores.mean()) / std.clamp_min(std_floor)
-        for slots, value in zip(candidates.values(), scaled, strict=True):
+        branch_scores = [scores[index, [slots[0] for slots in branches.values()]]
+                         for branches in candidates.values()]
+        means = torch.stack([branch.mean() for branch in branch_scores])
+        if len(candidates) > 1:
+            score_std[index] = means.std()
+        scaled = (means - means.mean()) / score_std[index].clamp_min(std_floor)
+        for branches, branch, value in zip(candidates.values(), branch_scores, scaled, strict=True):
+            slots = [slot for copies in branches.values() for slot in copies]
             advantages[index, slots] = value
             if value != 0:
                 response_weights[index, slots] = 1.0 / len(slots)
-    return advantages, response_weights, score_std, distinct
+            if score_continuations and len(branches) > 1:
+                relative = (branch - branch.mean()) / branch.std().clamp_min(std_floor)
+                for copies, advantage in zip(branches.values(), relative, strict=True):
+                    continuation[index, copies] = advantage
+                    if advantage != 0:
+                        continuation_weights[index, copies] = 1.0 / (len(branches) * len(copies))
+    return advantages, response_weights, score_std, distinct, continuation, continuation_weights
 
 
 def plan_advantages(scores, parsed, *, normalize):

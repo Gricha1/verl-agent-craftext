@@ -42,6 +42,10 @@ class PhasicGroupLearner(CrafterGroupLearner):
         current = -F.cross_entropy(logits.float().transpose(1, 2), labels, reduction="none")
         pg, old_kl, clip_fraction = policy_terms(current, mb.old_log_probs, mb.advantages, mb.response_mask,
                                                 getattr(mb, "policy_weights", None))
+        if hasattr(mb, "continuation_advantages"):
+            continuation_loss, _, _ = policy_terms(current, mb.old_log_probs, mb.continuation_advantages,
+                                                   mb.response_mask, mb.continuation_weights)
+            pg = pg + continuation_loss
         tokens = mb.text_mask.sum()
         self.observed_kl.append(torch.stack((text_kl.detach() * tokens, tokens.float())))
         stats = dict(clip_fraction=clip_fraction, reference_kl=text_kl.detach())

@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 from statistics import mean
 from time import perf_counter
 from types import SimpleNamespace
@@ -36,6 +37,34 @@ def pad_responses(frames, responses, tokenizer):
     present = torch.arange(width)[None, :] < lengths[:, None]
     return TensorDict(input_ids=ids.cuda(), response_mask=present.cuda(), text_mask=roles.cuda(),
                       pixel_values=torch.as_tensor(np.asarray(frames)).cuda())
+
+
+def continuation_span(tokenizer, tokens):
+    """Mark scored suffix tokens, including the decision to close a short plan."""
+    def decode(prefix):
+        return tokenizer.decode(prefix, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+    answer = decode(tokens)
+    plan = re.search(r"<plan>(.*?)</plan>", answer, re.S)
+    if plan is None:
+        return 0, 0
+    actions = [part for part in re.finditer(r"[^,]+", plan[1]) if part[0].strip() in NAMES]
+    if not actions:
+        return 0, 0
+    start = plan.start(1) + actions[0].end() if len(actions) > 1 else plan.end(1)
+    stop = plan.start(1) + actions[HORIZON - 1].end() if len(actions) >= HORIZON else plan.end()
+
+    def boundary(char_index):
+        lo, hi = 0, len(tokens)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(decode(tokens[:mid])) < char_index:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    return boundary(start), boundary(stop)
 
 
 class RGBLearner(PhasicGroupLearner):
@@ -387,11 +416,15 @@ def run(args, checkpoint, histories, request, validation):
     rng = torch.Generator(device="cuda").manual_seed(42)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     settings.pop("evaluate_checkpoint")
+    if not args.continuation_advantage:
+        settings.pop("continuation_advantage")
     settings.update(norm_adv_by_std_in_grpo=True, plan_score="real_reward_plus_value", plans=PLANS,
                     top_k=TOP_K, value_gamma=cfg["value_gamma"], imagine=False)
     if args.first_action_grpo:
         settings.update(plan_score="real_reward_plus_weighted_value", fixed_horizon=HORIZON,
                         short_plan_continuation="Noop", format_valid_bonus=0.0, advantage_scope="first_action")
+        if args.continuation_advantage:
+            settings["advantage_scope"] = "first_action_and_continuation"
     else:
         for key in ("first_action_grpo", "value_weight", "format_penalty", "std_floor"):
             settings.pop(key)
@@ -415,7 +448,12 @@ def run(args, checkpoint, histories, request, validation):
     episode_steps = dict.fromkeys(histories, 0)
     if args.resume:
         resume = torch.load(args.resume, map_location="cpu", weights_only=False)
-        if any(settings[key] != resume["settings"][key] for key in settings if key not in ("resume", "updates")):
+        saved_settings = dict(resume["settings"])
+        add_continuation = (args.continuation_advantage and not saved_settings.get("continuation_advantage")
+                            and saved_settings.get("advantage_scope") == "first_action")
+        if add_continuation:
+            saved_settings.update(continuation_advantage=True, advantage_scope="first_action_and_continuation")
+        if any(settings[key] != saved_settings.get(key) for key in settings if key not in ("resume", "updates")):
             raise ValueError("Resume must use the saved configuration")
         learner.restore(resume)
         histories.update(request("restore", resume["worlds"]))
@@ -429,6 +467,18 @@ def run(args, checkpoint, histories, request, validation):
         print(f"RGB_RESUMED {start_step} {learner.env_steps} {learner.aux_steps}", flush=True)
         print(f"RGB_RESUMED_OPTIMIZERS policy={len(learner.optimizer.state)} "
               f"value={len(learner.value_optimizer.state)} bc={len(learner.aux_optimizer.state)}", flush=True)
+        if add_continuation:
+            metadata = dict(resume_update=start_step, first_update=start_step + 1,
+                            checkpoint=args.resume.name, optimizer_states=dict(
+                                policy=len(learner.optimizer.state), value=len(learner.value_optimizer.state),
+                                bc=len(learner.aux_optimizer.state),
+                                dreamer=len(dreamer.world.online.opt.state) if dreamer else None))
+            print("RGB_CONTINUATION_MIGRATION", json.dumps(metadata), flush=True)
+            for filename, data in (("settings.json", settings), ("continuation_migration.json", metadata)):
+                path = args.output / filename
+                pending = path.with_suffix(".tmp")
+                pending.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                pending.replace(path)
     else:
         with (args.output / "settings.json").open("x", encoding="utf-8") as stream:
             json.dump(settings, stream, indent=2)
@@ -459,8 +509,9 @@ def run(args, checkpoint, histories, request, validation):
         batch = pad_responses(policy_frames, responses, learner.tokenizer)
         extra_metrics = {}
         if args.first_action_grpo:
-            adv, weights, reward_std, distinct = first_action_advantages(
-                scores, all_plans, format_penalty=args.format_penalty, std_floor=args.std_floor)
+            adv, weights, reward_std, distinct, tail_adv, tail_weights = first_action_advantages(
+                scores, all_plans, format_penalty=args.format_penalty, std_floor=args.std_floor,
+                score_continuations=args.continuation_advantage)
             token_counts = batch["response_mask"].sum(dim=1).clamp_min(1)
             batch["policy_weights"] = ((weights.flatten().cuda() / token_counts)[:, None]
                                        .expand_as(batch["response_mask"]).contiguous())
@@ -472,11 +523,23 @@ def run(args, checkpoint, histories, request, validation):
                 weighted_terminal_value=float((scores - returns)[parsed_groups].sum() / valid_count),
                 unique_first_actions=mean(distinct),
                 single_first_action_group_rate=mean(count == 1 for count in distinct),
-                zero_quality_advantage_group_rate=float((reward_std == 0).float().mean()),
+                zero_quality_advantage_group_rate=float(((reward_std == 0) &
+                                                         ~tail_adv.ne(0).any(dim=1)).float().mean()),
                 first_action_resampled_groups=timing.pop("first_action_resampled_groups", 0),
                 first_action_recovered_groups=timing.pop("first_action_recovered_groups", 0),
                 first_action_added_candidates=timing.pop("first_action_added_candidates", 0),
             )
+            if args.continuation_advantage:
+                suffix_weights = torch.zeros(batch["response_mask"].shape, dtype=torch.float32)
+                for index, weight in enumerate(tail_weights.flatten().tolist()):
+                    if weight:
+                        start, stop = continuation_span(learner.tokenizer, responses[index])
+                        if stop > start:
+                            suffix_weights[index, start:stop] = weight / (stop - start)
+                batch["continuation_weights"] = suffix_weights.cuda()
+                batch["continuation_advantages"] = tail_adv.flatten().cuda()
+                extra_metrics.update(continuation_advantage_std=float(tail_adv.std(dim=1).mean()),
+                                     continuation_signal_group_rate=float(tail_adv.ne(0).any(dim=1).float().mean()))
         else:
             adv, _, reward_std = plan_advantages(scores, parsed_groups, normalize=True)
         if not torch.isfinite(adv).all():
@@ -552,6 +615,7 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--first-action-grpo", action="store_true")
+    parser.add_argument("--continuation-advantage", action="store_true")
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--format-penalty", type=float, default=.25)
     parser.add_argument("--std-floor", type=float, default=.05)
@@ -573,6 +637,8 @@ def main():
         parser.error("Check value-weight, format-penalty and std-floor")
     if not args.first_action_grpo and args.value_weight != 1:
         parser.error("Weighted Value requires the fixed-horizon first-action GRPO variant")
+    if args.continuation_advantage and not args.first_action_grpo:
+        parser.error("Continuation advantage requires first-action GRPO")
     use_dreamer = bool(args.dreamer_heads)
     if use_dreamer and (not args.first_action_grpo or not args.dreamer_dyn or not args.dreamer_tok
                         or min(args.dreamer_chunk, args.dreamer_update_steps, args.dreamer_batch) < 1
