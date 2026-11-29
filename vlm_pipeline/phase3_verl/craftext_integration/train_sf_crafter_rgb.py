@@ -517,9 +517,9 @@ def run(args, checkpoint, histories, request, validation):
                 suffix_weights = torch.zeros(batch["response_mask"].shape, dtype=torch.float32)
                 for index, weight in enumerate(tail_weights.flatten().tolist()):
                     if weight:
-                        start, stop = continuation_span(learner.tokenizer, responses[index])
-                        if stop > start:
-                            suffix_weights[index, start:stop] = weight / (stop - start)
+                        suffix_start, suffix_end = continuation_span(learner.tokenizer, responses[index])
+                        if suffix_end > suffix_start:
+                            suffix_weights[index, suffix_start:suffix_end] = weight / (suffix_end - suffix_start)
                 batch["continuation_weights"] = suffix_weights.cuda()
                 batch["continuation_advantages"] = tail_adv.flatten().cuda()
                 extra_metrics.update(continuation_advantage_std=float(tail_adv.std(dim=1).mean()),
