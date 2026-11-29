@@ -15,7 +15,7 @@ def center_plan_scores(scores):
     return scores - scores.mean(dim=1, keepdim=True)
 
 
-def policy_terms(current, old, advantages, mask):
+def policy_terms(current, old, advantages, mask, weights=None):
     current, old = current[mask], old[mask]
     advantage = advantages[:, None].expand_as(mask)[mask]
     log_ratio = (current - old).clamp(-20.0, 20.0)
@@ -24,7 +24,12 @@ def policy_terms(current, old, advantages, mask):
     clipped = -advantage * ratio.clamp(0.8, 1.2)
     loss = torch.maximum(plain, clipped)
     loss = torch.where(advantage < 0, torch.minimum(loss, -3.0 * advantage), loss)
-    return loss.mean(), -log_ratio.detach(), (clipped > plain).float().mean().detach()
+    if weights is None:
+        policy_loss = loss.mean()
+    else:
+        weights = weights[mask]
+        policy_loss = (loss * weights).sum() / weights.sum().clamp_min(1e-6)
+    return policy_loss, -log_ratio.detach(), (clipped > plain).float().mean().detach()
 
 
 def grpo_losses(current, old, reference, advantages, mask):
@@ -42,8 +47,8 @@ def response_logits(model, batch):
     return logits, batch.input_ids[:, start:]
 
 
-def token_log_probs(model, batch, entropy=False):
-    logits, labels = response_logits(model, batch)
+def token_log_probs(model, batch, entropy=False, forward=response_logits):
+    logits, labels = forward(model, batch)
     logits = logits.float()
     if entropy:
         log_probs = logits.log_softmax(dim=-1)
@@ -57,6 +62,7 @@ class CrafterGroupLearner(Learner):
     """Use Sample Factory's minibatching, AdamW step, clipping and policy version."""
 
     cache_reference_log_probs = True
+    forward_responses = staticmethod(response_logits)
 
     def __init__(self, actor, reference, batch_size):
         cfg = SimpleNamespace(serial_mode=True, rollout=1, recurrence=1, with_vtrace=False,
@@ -77,7 +83,7 @@ class CrafterGroupLearner(Learner):
 
     def log_probs(self, model, batch, entropy=False):
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-            return token_log_probs(model, batch, entropy)
+            return token_log_probs(model, batch, entropy, self.forward_responses)
 
     def _calculate_losses(self, mb, num_invalids):
         current = self.log_probs(self.actor_critic, mb)

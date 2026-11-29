@@ -11,11 +11,11 @@ from .phasic_actor import topk_forward_kl
 from .sf_grpo_learner import CrafterGroupLearner, pack_responses, policy_terms, response_logits
 
 
-def masked_kl(reference, batch, logits, mask):
+def masked_kl(reference, batch, logits, mask, forward=response_logits):
     if not mask.any():
         return logits[mask].sum()
     with torch.no_grad():
-        old_logits, _ = response_logits(reference, batch)
+        old_logits, _ = forward(reference, batch)
     return topk_forward_kl(old_logits[mask], logits[mask]).mean()
 
 
@@ -37,10 +37,11 @@ class PhasicGroupLearner(CrafterGroupLearner):
 
     def _calculate_losses(self, mb, num_invalids):
         with self.autocast():
-            logits, labels = response_logits(self.actor_critic, mb)
-            text_kl = masked_kl(self.reference, mb, logits, mb.text_mask)
+            logits, labels = self.forward_responses(self.actor_critic, mb)
+            text_kl = masked_kl(self.reference, mb, logits, mb.text_mask, self.forward_responses)
         current = -F.cross_entropy(logits.float().transpose(1, 2), labels, reduction="none")
-        pg, old_kl, clip_fraction = policy_terms(current, mb.old_log_probs, mb.advantages, mb.response_mask)
+        pg, old_kl, clip_fraction = policy_terms(current, mb.old_log_probs, mb.advantages, mb.response_mask,
+                                                getattr(mb, "policy_weights", None))
         tokens = mb.text_mask.sum()
         self.observed_kl.append(torch.stack((text_kl.detach() * tokens, tokens.float())))
         stats = dict(clip_fraction=clip_fraction, reference_kl=text_kl.detach())
