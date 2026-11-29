@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 class Service:
-    def __init__(self, a):
+    def __init__(self, a, *, rgb_critic=None, rgb_text=None, rgb_tasks=None):
         import torch
         import torch.nn.functional as F
         from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
@@ -70,17 +70,21 @@ class Service:
         from dreamer4.models.agent_heads import terminal_bins
         self.term_bin = None if self.cont else terminal_bins(self.heads.reward, world.continues_from_reward, dev)
         man = world.dataset.manifest
-        self.critics = []
-        for cp in [a.critic] + [x for x in a.extra_critics.split(",") if x]:
-            cst = torch.load(cp, map_location="cpu", weights_only=False)
-            text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer or cst["args"]["text_tokenizer"]) / "tokenizer.json"))
-            lm = AutoModelForCausalLM.from_pretrained(a.init or cst["args"]["init_checkpoint"], dtype=torch.float32)
-            lm.resize_token_embeddings(len(text)); lm.tie_weights()
-            cr = attach_for(SLMReasonAct(lm, cst["args"]["readout"]).to(dev), cst)
-            cr.load_state_dict(cst["model"]); cr.eval()
-            self.critics.append(cr)
-            self.tasks = cst["tasks"]
-            plan = int(cst["args"].get("plan") or 16)
+        self.shared_rgb_critic = rgb_critic is not None
+        self.critics = [rgb_critic] if self.shared_rgb_critic else []
+        if self.shared_rgb_critic:
+            text, self.tasks, plan = rgb_text, rgb_tasks, 16
+        else:
+            for cp in [a.critic] + [x for x in a.extra_critics.split(",") if x]:
+                cst = torch.load(cp, map_location="cpu", weights_only=False)
+                text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer or cst["args"]["text_tokenizer"]) / "tokenizer.json"))
+                lm = AutoModelForCausalLM.from_pretrained(a.init or cst["args"]["init_checkpoint"], dtype=torch.float32)
+                lm.resize_token_embeddings(len(text)); lm.tie_weights()
+                cr = attach_for(SLMReasonAct(lm, cst["args"]["readout"]).to(dev), cst)
+                cr.load_state_dict(cst["model"]); cr.eval()
+                self.critics.append(cr)
+                self.tasks = cst["tasks"]
+                plan = int(cst["args"].get("plan") or 16)
         enc = lambda s: text.encode(s, add_special_tokens=False)
         self.pre = torch.tensor([enc("System:\n" + SYSTEM_PLAN.format(plan) + "\nUser:\n")], device=dev)
         posts = [enc(f"\nTask: {t}\nAssistant:\n") for t in self.tasks]
@@ -197,7 +201,7 @@ class Service:
                 out_p.append((lr_.softmax(-1) * self.term_bin).sum(-1))
         return torch.cat(out_r).view(len(ks), C).T, torch.cat(out_p).view(len(ks), C).T
 
-    def score_rows(self, lane_z, lane_played, lane_t, lane_g, plans, prior=None):
+    def score_rows(self, lane_z, lane_played, lane_t, lane_g, plans, prior=None, *, components=False):
         """lane_z [n, >=4, 64, 16] latent history (last 4 used), lane_played [n, 3] a_{t-3..t-1}, lane_t [n] step index,
         lane_g [n] task id; plans: per row a list of action ids. Returns the score per row."""
         torch, a, dev, H, ctx = self.torch, self.a, self.dev, self.H, self.ctx
@@ -217,7 +221,6 @@ class Service:
         prior = None if prior is None else prior[rows]
         d = self.dream(Zt[:, 4 - ctx:], acts, prior)                              # [C, H, 64, 16]
         S = torch.cat([Zt, d], 1)
-        Wk = torch.stack([S[:, k:k + 4] for k in range(1, H + 1)], 1)
         into = torch.cat([into_real, acts[:, ctx - 1:]], 1)
         # fresh flags differ per row only at the episode start (t < 3): group rows by their pattern
         rk = torch.zeros(len(rows), H, device=dev); pk = torch.zeros(len(rows), H, device=dev)
@@ -230,15 +233,32 @@ class Service:
             r_, p_ = self.agent_scan(S[ix], into[ix], list(pat) + [True] * H, g[ix],
                                     list(range(1, H + 1)), None if prior is None else prior[ix])
             rk[ix], pk[ix] = r_, p_
-        v = self.value_of(Wk.flatten(0, 1), g.repeat_interleave(H, 0)).view(-1, H)
         last = valid.long().sum(1) - 1
         alive = torch.cumprod(torch.cat([torch.ones_like(pk[:, :1]), 1 - pk], 1), 1)
         disc = a.gamma ** torch.arange(H, device=dev, dtype=torch.float32)
         rsum = (disc * alive[:, :H] * rk * valid).sum(1)
-        vl = v.gather(1, last[:, None])[:, 0]
+        if self.shared_rgb_critic:
+            if any(len(plan) != H for plan in plans):
+                raise ValueError("RGB Dreamer branches require a fixed horizon")
+            values = []
+            for start in range(0, len(S), a.decode_chunk):
+                part = slice(start, start + a.decode_chunk)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    images = self.tok.decode_latents(S[part])[:, -4:]
+                rgb = (images.float().permute(0, 1, 3, 4, 2).clamp(0, 1) * 255).round().to(torch.uint8)
+                values.append(self.value_of(rgb, g[part]))
+            vl = torch.cat(values)
+        else:
+            Wk = torch.stack([S[:, k:k + 4] for k in range(1, H + 1)], 1)
+            v = self.value_of(Wk.flatten(0, 1), g.repeat_interleave(H, 0)).view(-1, H)
+            vl = v.gather(1, last[:, None])[:, 0]
         tail = a.gamma ** (last + 1).float() * alive.gather(1, (last + 1)[:, None])[:, 0] * vl
-        if self.cont:
+        if self.cont and not self.shared_rgb_critic:
             tail = tail + (a.gamma * disc * alive[:, :H] * pk * v.masked_fill(~valid, 0) * valid).sum(1)
+        if components:
+            if M_ != 1:
+                raise ValueError("Plan components require one Dreamer rollout per branch")
+            return rsum, tail
         sc = rsum + tail
         if M_ > 1:
             scm = sc.view(-1, M_)

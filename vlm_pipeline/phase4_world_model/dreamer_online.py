@@ -39,7 +39,10 @@ class OnlineDreamer:
         )
         self.critic_params = list(service.critics[0].parameters())
         service.critics[0].requires_grad_(True)
-        self.critic_opt = torch.optim.AdamW(self.critic_params, lr=service.a.critic_lr)
+        self.critic_opt = (None if service.shared_rgb_critic else
+                           torch.optim.AdamW(self.critic_params, lr=service.a.critic_lr))
+        self.gae_lambda = None
+        self.gae_samples = 0
         self.teacher_data = None
 
     def teacher_critic(self, train_dir, latent_file, batches):
@@ -117,6 +120,8 @@ class OnlineDreamer:
             reward = torch.tensor(rewards, device=s.dev)
             done = torch.tensor(terminal, device=s.dev)
             gi = torch.tensor(tasks, device=s.dev)
+            gae_target = (torch.tensor([row[-1] for row in rows], device=s.dev)
+                          if self.gae_lambda is not None else None)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 # Train the encoder and decoder on real clips. Anchor the coordinate
                 # system for the SLM and stop the dynamics target from chasing itself.
@@ -165,12 +170,17 @@ class OnlineDreamer:
                 if s.cont:
                     cont_loss = F.binary_cross_entropy_with_logits(s.heads.cont(after).squeeze(-1).float(), done.float())
                 with torch.no_grad():
-                    next_v = s._critic_mean(s._critic_out(s.critics[0], new_z, gi))
+                    next_input = frames[:, -4:] if s.shared_rgb_critic else new_z
+                    next_v = s._critic_mean(s._critic_out(s.critics[0], next_input, gi))
                     target = reward + s.a.gamma * (~done) * next_v
                 value_loss = s.heads.value.loss(s.heads.value.at(before, 0), target)
                 clone_loss = F.cross_entropy(s.heads.policy.at(before, 0).float(), acts[:, -1])
-                critic = s._critic_out(s.critics[0], old_z, gi)
-                critic_loss = s.critics[0].value_head.loss(critic, target) if s.hl else F.mse_loss(critic, target)
+                critic_loss = None
+                if self.critic_opt is not None:
+                    critic = s._critic_out(s.critics[0], old_z, gi)
+                    critic_target = target if gae_target is None else gae_target
+                    critic_loss = (s.critics[0].value_head.loss(critic, critic_target) if s.hl
+                                   else F.mse_loss(critic, critic_target))
                 # Separate gradient paths: RL loss belongs to veRL; auxiliary
                 # objectives train the scorer only on real transitions.
                 world_loss, _ = self.losses(dict(
@@ -180,55 +190,68 @@ class OnlineDreamer:
                 ))
                 loss = recon + latent_anchor + world_loss
             terms = dict(recon=recon, anchor=latent_anchor, dynamics=prediction, reward=reward_loss,
-                         terminal=cont_loss, value=value_loss, clone=clone_loss, slm_value=critic_loss)
+                         terminal=cont_loss, value=value_loss, clone=clone_loss)
+            if critic_loss is not None:
+                terms["slm_value"] = critic_loss
             if not torch.stack([v.detach() for v in terms.values()]).isfinite().all():
                 raise FloatingPointError("non-finite online Dreamer loss")
             self.opt.zero_grad(set_to_none=True)
-            self.critic_opt.zero_grad(set_to_none=True)
             loss.backward()
-            critic_loss.backward()
             torch.nn.utils.clip_grad_norm_(self.params, 1., error_if_nonfinite=True)
-            torch.nn.utils.clip_grad_norm_(self.critic_params, 1., error_if_nonfinite=True)
             self.opt.step()
-            self.critic_opt.step()
+            if self.critic_opt is not None:
+                self.critic_opt.zero_grad(set_to_none=True)
+                critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.critic_params, 1., error_if_nonfinite=True)
+                self.critic_opt.step()
             for key, value in terms.items():
                 totals[key] = totals.get(key, 0.) + float(value.detach())
         self.version += 1
-        return dict(world_updates=s.a.world_ft_steps, world_replay=len(self.replay),
+        gae_samples, self.gae_samples = self.gae_samples, 0
+        return dict(world_updates=s.a.world_ft_steps, world_replay=len(self.replay), gae_samples=gae_samples,
+                    critic_target=("shared_rgb" if s.shared_rgb_critic else
+                                   "gae" if self.gae_lambda is not None else "td1"),
                     world_seconds=perf_counter() - started,
                     **{f"world_loss_{k}": v / s.a.world_ft_steps for k, v in totals.items()})
 
-    def save(self, directory, step):
+    def state_dict(self):
         s = self.service
+        return dict(tokenizer=s.tok.tok.state_dict(), dynamics=s.dyn.state_dict(), heads=s.heads.state_dict(),
+                    critic=s.critics[0].state_dict(), optimizer=self.opt.state_dict(),
+                    critic_optimizer=None if self.critic_opt is None else self.critic_opt.state_dict(),
+                    loss_normalizer=self.losses.state_dict(), replay=list(self.replay), version=self.version,
+                    rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(s.dev))
+
+    def save(self, directory, step):
         path = Path(directory) / "dreamer_online.pt"
         tmp = path.with_suffix(".tmp")
-        torch.save(dict(tokenizer=s.tok.tok.state_dict(), dynamics=s.dyn.state_dict(), heads=s.heads.state_dict(),
-                        critic=s.critics[0].state_dict(), optimizer=self.opt.state_dict(),
-                        critic_optimizer=self.critic_opt.state_dict(), loss_normalizer=self.losses.state_dict(),
-                        replay=list(self.replay),
-                        version=self.version, step=step, rng=torch.get_rng_state(),
-                        cuda_rng=torch.cuda.get_rng_state(s.dev)), tmp)
+        torch.save(dict(self.state_dict(), step=step), tmp)
         os.replace(tmp, path)
 
     def restore(self, path):
-        s = self.service
         path = Path(path)
         state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         step = int(path.parent.name.removeprefix("global_step_"))
         if state["step"] != step:
             raise ValueError(f"Dreamer checkpoint step {state['step']} differs from {step}")
+        self.load_state_dict(state)
+        return {"restored_online_step": step, "world_version": self.version, "world_replay": len(self.replay)}
+
+    def load_state_dict(self, state):
+        s = self.service
         if len(state["replay"]) > self.replay.maxlen:
             raise ValueError("Online Dreamer checkpoint replay exceeds the configured buffer")
         s.tok.tok.load_state_dict(state["tokenizer"])
         s.dyn.load_state_dict(state["dynamics"])
         s.heads.load_state_dict(state["heads"])
-        s.critics[0].load_state_dict(state["critic"])
+        if not s.shared_rgb_critic:
+            s.critics[0].load_state_dict(state["critic"])
         self.opt.load_state_dict(state["optimizer"])
-        self.critic_opt.load_state_dict(state["critic_optimizer"])
+        if self.critic_opt is not None:
+            self.critic_opt.load_state_dict(state["critic_optimizer"])
         self.losses.load_state_dict(state["loss_normalizer"])
         self.replay.clear()
         self.replay.extend(state["replay"])
         self.version = state["version"]
         torch.set_rng_state(state["rng"])
         torch.cuda.set_rng_state(state["cuda_rng"], s.dev)
-        return {"restored_online_step": step, "world_version": self.version, "world_replay": len(self.replay)}

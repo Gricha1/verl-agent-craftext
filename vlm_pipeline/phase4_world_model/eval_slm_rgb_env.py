@@ -77,6 +77,22 @@ def roll_out(world, history, plans, gamma):
     return results
 
 
+def dreamer_context(env):
+    import crafter
+    from crafter_balrog_text import frame_info, relative_frame
+    from prepare import ACHIEVEMENT_IDS, describe
+
+    player = env._player
+    observed = frame_info(env, dict(inventory=player.inventory, player_pos=player.pos, semantic=env._sem_view()))
+    observed.update(daylight=env._world.daylight, ripe_plants=[
+        obj.pos for obj in env._world.objects if isinstance(obj, crafter.objects.Plant) and obj.ripe
+    ])
+    packed = np.empty(66, dtype=np.int32)
+    packed[:-1] = describe(relative_frame(observed)[0])[0]
+    packed[-1] = sum(1 << ACHIEVEMENT_IDS[name] for name, count in player.achievements.items() if count > 0)
+    return packed
+
+
 def crafter_worker(connection, seeds, gamma, replayable):
     import crafter
 
@@ -95,6 +111,8 @@ def crafter_worker(connection, seeds, gamma, replayable):
         if command == "score":
             output = {seed: roll_out(worlds[seed], histories[seed], plans, gamma)
                       for seed, plans in inputs.items()}
+        elif command == "context":
+            output = {seed: dreamer_context(worlds[seed]) for seed in inputs}
         elif command == "step":
             output = {}
             for seed, action in inputs.items():
@@ -175,8 +193,6 @@ def end_values(model, frames, pre, post, chunk):
             emb, mask, _ = model.prefix(batch, pre, post_ids, torch.ones_like(post_ids))
             state = model.backbone(inputs_embeds=emb, attention_mask=mask).last_hidden_state[:, -1]
             outputs = model.value_head(state)
-        if hasattr(model.value_head, "centers"):
-            outputs = model.value_head.mean(outputs)
         values.extend(outputs.float().reshape(-1).tolist())
     return values
 
