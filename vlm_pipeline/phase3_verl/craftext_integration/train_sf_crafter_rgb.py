@@ -449,10 +449,6 @@ def run(args, checkpoint, histories, request, validation):
     if args.resume:
         resume = torch.load(args.resume, map_location="cpu", weights_only=False)
         saved_settings = dict(resume["settings"])
-        add_continuation = (args.continuation_advantage and not saved_settings.get("continuation_advantage")
-                            and saved_settings.get("advantage_scope") == "first_action")
-        if add_continuation:
-            saved_settings.update(continuation_advantage=True, advantage_scope="first_action_and_continuation")
         if any(settings[key] != saved_settings.get(key) for key in settings if key not in ("resume", "updates")):
             raise ValueError("Resume must use the saved configuration")
         learner.restore(resume)
@@ -467,18 +463,6 @@ def run(args, checkpoint, histories, request, validation):
         print(f"RGB_RESUMED {start_step} {learner.env_steps} {learner.aux_steps}", flush=True)
         print(f"RGB_RESUMED_OPTIMIZERS policy={len(learner.optimizer.state)} "
               f"value={len(learner.value_optimizer.state)} bc={len(learner.aux_optimizer.state)}", flush=True)
-        if add_continuation:
-            metadata = dict(resume_update=start_step, first_update=start_step + 1,
-                            checkpoint=args.resume.name, optimizer_states=dict(
-                                policy=len(learner.optimizer.state), value=len(learner.value_optimizer.state),
-                                bc=len(learner.aux_optimizer.state),
-                                dreamer=len(dreamer.world.online.opt.state) if dreamer else None))
-            print("RGB_CONTINUATION_MIGRATION", json.dumps(metadata), flush=True)
-            for filename, data in (("settings.json", settings), ("continuation_migration.json", metadata)):
-                path = args.output / filename
-                pending = path.with_suffix(".tmp")
-                pending.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-                pending.replace(path)
     else:
         with (args.output / "settings.json").open("x", encoding="utf-8") as stream:
             json.dump(settings, stream, indent=2)
