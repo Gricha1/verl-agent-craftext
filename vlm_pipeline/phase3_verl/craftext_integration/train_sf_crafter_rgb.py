@@ -24,6 +24,9 @@ from slm_plan_text import EOS, NAMES, prompt_parts
 from train_slm_reason_act_d4 import SLMCrafterRGB, load_split
 from .plan_advantages import PLAN_FORMAT_ADVANTAGE, first_action_advantages, plan_advantages
 from .phasic_actor import text_roles
+from .rgb_distinct_actions import action_log_weights, conditional_log_probs, pack_action_groups
+from .rgb_replan import RGBReplanner
+from .sf_grpo_learner import policy_terms
 from .sf_grpo_phasic import PhasicGroupLearner, masked_kl
 
 
@@ -82,6 +85,37 @@ class RGBLearner(PhasicGroupLearner):
     def forward_responses(self, model, batch):
         _, logits, _ = model(*self.inputs(batch.pixel_values), batch.input_ids, batch.response_mask)
         return logits, batch.input_ids
+
+    def categorical_log_probs(self, model, batch):
+        with self.autocast():
+            weights = action_log_weights(self, model, batch.pixel_values, batch.input_ids, batch.prefix_mask)
+        return conditional_log_probs(weights, batch.allowed)
+
+    def log_probs(self, model, batch, entropy=False):
+        if not hasattr(batch, "actions"):
+            return super().log_probs(model, batch, entropy)
+        logp = self.categorical_log_probs(model, batch)
+        if entropy:
+            ent = -(logp.exp() * logp.masked_fill(~batch.allowed, 0)).sum(-1)
+            return batch.behavior_logp, ent
+        return logp.gather(-1, batch.actions[..., None]).squeeze(-1)
+
+    def _calculate_losses(self, mb, num_invalids):
+        if not hasattr(mb, "actions"):
+            return super()._calculate_losses(mb, num_invalids)
+        logp = self.categorical_log_probs(self.actor_critic, mb)
+        with torch.no_grad():
+            reference = self.categorical_log_probs(self.reference, mb)
+        delta = reference.masked_fill(~mb.allowed, 0) - logp.masked_fill(~mb.allowed, 0)
+        kl = (reference.exp() * delta).sum(-1).mean()
+        taken = logp.gather(-1, mb.actions[..., None]).flatten()[:, None]
+        pg, old_kl, clip_fraction = policy_terms(
+            taken, mb.old_log_probs.flatten()[:, None], mb.advantages.flatten(), mb.response_mask.flatten()[:, None],
+        )
+        self.observed_kl.append(torch.stack((kl.detach() * taken.numel(), kl.new_tensor(taken.numel()))))
+        return None, pg, 0.0, old_kl, self.text_kl_beta * kl, 0.0, {
+            "clip_fraction": clip_fraction, "reference_kl": kl.detach(),
+        }
 
     def fit_value(self, frames, targets):
         self.value_optimizer.zero_grad(set_to_none=True)
@@ -292,14 +326,19 @@ def plan_step(learner, histories, request, rng, args, timings, *, training_sampl
     return groups, scores, returns, outcomes
 
 
-def collect(learner, histories, request, rng, args, gamma, episode_steps, dreamer=None, gae_lambda=None):
+def collect(learner, histories, request, rng, args, gamma, episode_steps, dreamer=None, gae_lambda=None, replanner=None):
     timings = Counter()
     sampled, reward_steps, terminals, episodes = [], [], [], []
     next_windows = []
     for index in range(args.rollout_steps):
         training_sample = index % args.train_every == 0
-        groups, scores, returns, outcomes = plan_step(learner, histories, request, rng, args, timings,
-                                                       training_sample=training_sample, dreamer=dreamer)
+        if replanner is None:
+            groups, scores, returns, outcomes = plan_step(learner, histories, request, rng, args, timings,
+                                                           training_sample=training_sample, dreamer=dreamer)
+        else:
+            groups, scores, returns, outcomes = replanner.step(
+                learner, histories, request, rng, args, timings, training_sample,
+            )
         if training_sample:
             sampled.append((index, list(histories.values()), groups, scores, returns))
         resets = {}
@@ -321,6 +360,8 @@ def collect(learner, histories, request, rng, args, gamma, episode_steps, dreame
         histories.update(request("reset", resets))
         if resets and dreamer is not None:
             dreamer.reset(request, resets)
+        if resets and replanner is not None:
+            replanner.reset(request, resets)
 
     if gae_lambda is None:
         targets = np.asarray(end_values(learner.actor_critic, list(histories.values()), learner.pre, learner.post, args.chunk))
@@ -342,7 +383,7 @@ def collect(learner, histories, request, rng, args, gamma, episode_steps, dreame
     return sampled, values, episodes, timings
 
 
-def validate(learner, request, args, dreamer=None, report=False):
+def validate(learner, request, args, dreamer=None, report=False, replanner=None):
     seeds = range(150000000, 150000000 + args.val_envs)
     histories = request("rewind", dict.fromkeys(seeds))
     values = {}
@@ -350,9 +391,14 @@ def validate(learner, request, args, dreamer=None, report=False):
     parsed = plans = 0
     if dreamer is not None:
         dreamer.clear_validation(request)
+    if replanner is not None:
+        replanner.reset(request, seeds)
     rng = torch.Generator(device="cuda").manual_seed(0)
     for _ in range(args.val_cap):
-        groups, _, _, outcomes = plan_step(learner, histories, request, rng, args, Counter(), dreamer=dreamer)
+        if replanner is None:
+            groups, _, _, outcomes = plan_step(learner, histories, request, rng, args, Counter(), dreamer=dreamer)
+        else:
+            groups, _, _, outcomes = replanner.step(learner, histories, request, rng, args, Counter(), False)
         if report:
             parsed += sum(bool(plan) for group in groups for _, plan in group)
             plans += sum(len(group) for group in groups)
@@ -379,7 +425,7 @@ def log(output, **metrics):
     print(line, flush=True)
 
 
-def save(output, step, learner, cfg, tasks, settings, request, episode_steps, rng, dreamer=None):
+def save(output, step, learner, cfg, tasks, settings, request, episode_steps, rng, dreamer=None, replanner=None):
     destination = output / f"checkpoint_{step:04d}.pt"
     temporary = destination.with_suffix(".tmp")
     payload = learner._get_checkpoint_dict()
@@ -390,6 +436,8 @@ def save(output, step, learner, cfg, tasks, settings, request, episode_steps, rn
         payload["critic_hl"] = learner.actor_critic.value_head.cfg
     if dreamer is not None:
         payload["dreamer"] = dreamer.state_dict()
+    if replanner is not None:
+        payload["carried_tails"] = replanner.tails.get(request, {})
     torch.save(payload, temporary)
     temporary.replace(destination)
 
@@ -410,6 +458,8 @@ def run(args, checkpoint, histories, request, validation):
     cfg, tasks = checkpoint["args"], checkpoint["tasks"]
     learner = make_learner(checkpoint, args.minibatch)
     actor = learner.actor_critic
+    replanner = RGBReplanner(args.replan_mode) if args.replan_mode else None
+    action_only = args.replan_mode == "distinct_first"
     dreamer = None
     if args.dreamer_heads:
         from .rgb_dreamer_rollout import RGBDreamer
@@ -418,6 +468,11 @@ def run(args, checkpoint, histories, request, validation):
     rng = torch.Generator(device="cuda").manual_seed(42)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     settings.pop("evaluate_checkpoint")
+    if replanner is None:
+        settings.pop("replan_mode")
+    else:
+        settings.update(advantage_horizon=2, advantage_bootstrap="real_replanning_value", replan_gamma=args.replan_gamma,
+                        carry_previous_plan=args.replan_mode == "carry", masked_first_action_kl=action_only)
     for key in ("compact_eos", "shared_prefix_rollouts"):
         if not settings[key]:
             settings.pop(key)
@@ -430,6 +485,8 @@ def run(args, checkpoint, histories, request, validation):
                         short_plan_continuation="Noop", format_valid_bonus=0.0, advantage_scope="first_action")
         if args.continuation_advantage:
             settings["advantage_scope"] = "first_action_and_continuation"
+        if action_only:
+            settings["advantage_scope"] = "distinct_first_action"
     else:
         for key in ("first_action_grpo", "value_weight", "format_penalty", "std_floor"):
             settings.pop(key)
@@ -445,8 +502,11 @@ def run(args, checkpoint, histories, request, validation):
         timing = Counter()
         parsed = plans = 0
         trajectory = sha256()
-        for _ in range(args.rollout_steps):
-            groups, _, _, outcomes = plan_step(learner, histories, request, rng, args, timing, dreamer=dreamer)
+        for index in range(args.rollout_steps):
+            if replanner is None:
+                groups, _, _, outcomes = plan_step(learner, histories, request, rng, args, timing, dreamer=dreamer)
+            else:
+                groups, _, _, outcomes = replanner.step(learner, histories, request, rng, args, timing, index == 0)
             trajectory.update(json.dumps([[plan for _, plan in group] for group in groups]).encode())
             trajectory.update(json.dumps([(seed, value[1], value[2], value[3])
                                           for seed, value in outcomes.items()]).encode())
@@ -470,6 +530,8 @@ def run(args, checkpoint, histories, request, validation):
         episode_steps = resume["episode_steps"]
         if dreamer is not None:
             dreamer.restore(resume["dreamer"])
+        if replanner is not None:
+            replanner.tails[request] = dict(resume["carried_tails"])
         rng.set_state(resume["rollout_rng"])
         torch.set_rng_state(resume["torch_rng"])
         torch.cuda.set_rng_state(resume["cuda_rng"])
@@ -484,9 +546,11 @@ def run(args, checkpoint, histories, request, validation):
     for step in range(start_step + 1, args.updates + 1):
         start = perf_counter()
         actor.eval()
+        if replanner is not None:
+            replanner.action_samples.clear()
         sampled, targets, episodes, timing = collect(
             learner, histories, request, rng, args, cfg["value_gamma"], episode_steps, dreamer=dreamer,
-            gae_lambda=cfg.get("value_gae_lambda"),
+            gae_lambda=cfg.get("value_gae_lambda"), replanner=replanner,
         )
         rollout_seconds = perf_counter() - start
         world_metrics = {"dreamer": dreamer.update()} if dreamer is not None else {}
@@ -504,15 +568,16 @@ def run(args, checkpoint, histories, request, validation):
                 all_plans.extend([plan for _, plan in group] for group in groups)
         scores = torch.tensor(all_scores, dtype=torch.float32)
         parsed_groups = torch.tensor(parsed, dtype=torch.bool).reshape_as(scores)
-        batch = pad_responses(policy_frames, responses, learner.tokenizer)
+        batch = None if action_only else pad_responses(policy_frames, responses, learner.tokenizer)
         extra_metrics = {}
         if args.first_action_grpo:
             adv, weights, reward_std, distinct, tail_adv, tail_weights = first_action_advantages(
                 scores, all_plans, format_penalty=args.format_penalty, std_floor=args.std_floor,
                 score_continuations=args.continuation_advantage)
-            token_counts = batch["response_mask"].sum(dim=1).clamp_min(1)
-            batch["policy_weights"] = ((weights.flatten().cuda() / token_counts)[:, None]
-                                       .expand_as(batch["response_mask"]).contiguous())
+            if not action_only:
+                token_counts = batch["response_mask"].sum(dim=1).clamp_min(1)
+                batch["policy_weights"] = ((weights.flatten().cuda() / token_counts)[:, None]
+                                           .expand_as(batch["response_mask"]).contiguous())
             returns = torch.tensor(all_returns, dtype=torch.float32)
             valid_count = parsed_groups.sum().clamp_min(1)
             extra_metrics = dict(
@@ -542,9 +607,20 @@ def run(args, checkpoint, histories, request, validation):
             adv, _, reward_std = plan_advantages(scores, parsed_groups, normalize=True)
         if not torch.isfinite(adv).all():
             raise ValueError("Non-finite real-plan advantage")
-        batch["advantages"] = adv.flatten().cuda()
         actor_start = perf_counter()
-        actor_metrics = learner.train_groups(batch, args.envs * args.rollout_steps)
+        if action_only:
+            batch = pack_action_groups(value_frames, replanner.action_samples, adv, learner.device)
+            learner.batch_size = args.minibatch // PLANS
+            try:
+                actor_metrics = learner.train_groups(batch, args.envs * args.rollout_steps)
+            finally:
+                learner.batch_size = args.minibatch
+            actor_metrics["actor/action_kl"] = actor_metrics.pop("actor/text_kl")
+            actor_metrics["actor/action_kl_beta"] = actor_metrics.pop("actor/text_kl_beta")
+            extra_metrics["raw_do_rate"] = timing["raw_do_candidates"] / max(timing["raw_valid_candidates"], 1)
+        else:
+            batch["advantages"] = adv.flatten().cuda()
+            actor_metrics = learner.train_groups(batch, args.envs * args.rollout_steps)
         actor_seconds = perf_counter() - actor_start
         del batch, policy_frames, responses
         value_start = perf_counter()
@@ -570,11 +646,12 @@ def run(args, checkpoint, histories, request, validation):
             **{"online_value_hl_ce" if learner.hl else "online_value_mse": value_loss},
             **actor_metrics, **teacher_metrics, **extra_metrics, **world_metrics)
         if step in (2, args.updates) or step % args.save_every == 0:
-            save(args.output, step, learner, cfg, tasks, settings, request, episode_steps, rng, dreamer=dreamer)
+            save(args.output, step, learner, cfg, tasks, settings, request, episode_steps, rng,
+                 dreamer=dreamer, replanner=replanner)
         if step % args.validate_every == 0:
             actor.eval()
             log(args.output, update=step, real_steps=learner.env_steps, val_worlds=args.val_envs,
-                val_cap=args.val_cap, val_achievements=validate(learner, validation, args, dreamer=dreamer))
+                val_cap=args.val_cap, val_achievements=validate(learner, validation, args, dreamer=dreamer, replanner=replanner))
     print(f"RGB_GRPO_DONE {args.updates}", flush=True)
 
 
@@ -602,6 +679,32 @@ def evaluate_dreamer(args, checkpoint):
     print(f"RGB_DREAMER_EVAL_DONE {len(episodes)} worlds score={score:.6f}", flush=True)
 
 
+def evaluate_real_env(args, checkpoint):
+    if checkpoint["settings"].get("replan_mode") != args.replan_mode:
+        raise ValueError("Evaluation must use the checkpoint's replanning policy")
+    seeds = range(150000000, 150000000 + args.val_envs)
+    replanner = RGBReplanner(args.replan_mode) if args.replan_mode else None
+    with crafter_worlds(seeds, args.workers, checkpoint["args"]["value_gamma"], replayable=True,
+                        shared_prefixes=args.shared_prefix_rollouts) as (_, request):
+        learner = make_learner(checkpoint, args.minibatch)
+        learner.actor_critic.eval()
+        start = perf_counter()
+        score, episodes, rate = validate(learner, request, args, report=True, replanner=replanner)
+    protocol = "crafter-all-128" if (args.val_envs, args.val_cap) == (128, 2000) else None
+    result = dict(score=score, step=checkpoint["step"], episodes_n=len(episodes), episodes=episodes,
+                  parse_rate=rate, seconds=perf_counter() - start, plan=PLAN_LENGTH, horizon=HORIZON,
+                  args=dict(game="crafter", seeds=f"150000000:{150000000 + args.val_envs}", max_steps=args.val_cap,
+                            seed=0, protocol=protocol, imagine=False, plans=PLANS, decode="topk", top_k=TOP_K,
+                            temperature=1.0, gamma=checkpoint["args"]["value_gamma"],
+                            score="real_reward_plus_value", execute=1, horizon=HORIZON,
+                            value_weight=args.value_weight, replan_mode=args.replan_mode,
+                            carried_plan=args.replan_mode == "carry"))
+    pending = args.eval_output.with_suffix(".tmp")
+    pending.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    pending.replace(args.eval_output)
+    print(f"RGB_ENV_EVAL_DONE {len(episodes)} worlds score={score:.6f}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "output", "teacher-train", "teacher-labels"):
@@ -616,6 +719,7 @@ def main():
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--first-action-grpo", action="store_true")
     parser.add_argument("--continuation-advantage", action="store_true")
+    parser.add_argument("--replan-mode", choices=("carry", "distinct_first"))
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--format-penalty", type=float, default=.25)
     parser.add_argument("--std-floor", type=float, default=.05)
@@ -646,8 +750,13 @@ def main():
                         or min(args.dreamer_chunk, args.dreamer_update_steps, args.dreamer_batch) < 1
                         or args.dreamer_batch > args.dreamer_buffer):
         parser.error("Dreamer requires first-action GRPO, all three world checkpoints and positive world batches")
-    if args.evaluate_checkpoint and (not args.eval_output or not use_dreamer):
-        parser.error("Dreamer evaluation requires --eval-output and the world configuration")
+    if args.replan_mode and (use_dreamer or not args.first_action_grpo
+                             or args.continuation_advantage != (args.replan_mode == "carry")):
+        parser.error("Replanning requires Crafter and the matching first-action or continuation objective")
+    if args.replan_mode == "distinct_first" and args.minibatch % PLANS:
+        parser.error("Distinct-first GRPO requires a whole number of plan groups per minibatch")
+    if args.evaluate_checkpoint and not args.eval_output:
+        parser.error("Evaluation requires --eval-output")
     checkpoint = torch.load(args.evaluate_checkpoint or args.checkpoint, map_location="cpu", weights_only=False)
     cfg = checkpoint["args"]
     value_ok = (checkpoint.get("critic_hl") and cfg.get("value_gae_lambda") is not None if use_dreamer else
@@ -656,10 +765,15 @@ def main():
             or not cfg.get("rgb_policy") or cfg["plan"] != PLAN_LENGTH or not value_ok):
         parser.error("Expected final Stage 1 RGB plan16 with HL-Gauss + GAE for Dreamer or scalar Value for Crafter")
     args.max_tokens = cfg["gen_tokens"]
+    if args.replan_mode:
+        args.replan_gamma = cfg["value_gamma"]
     args.output.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(42)
     if args.evaluate_checkpoint:
-        evaluate_dreamer(args, checkpoint)
+        if use_dreamer:
+            evaluate_dreamer(args, checkpoint)
+        else:
+            evaluate_real_env(args, checkpoint)
         return
     with ExitStack() as stack:
         histories, request = stack.enter_context(crafter_worlds(range(170000000, 170000000 + args.envs), args.workers,

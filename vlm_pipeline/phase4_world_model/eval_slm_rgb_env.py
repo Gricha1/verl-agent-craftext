@@ -185,6 +185,25 @@ def crafter_worker(connection, seeds, gamma, replayable, shared_prefixes=False):
         if command == "score":
             output = {seed: run_branches(worlds[seed], histories[seed], plans, gamma)
                       for seed, plans in inputs.items()}
+        elif command == "preview_steps" and replayable:
+            output = {}
+            for seed, actions in inputs.items():
+                world = worlds[seed]
+                results = {}
+                for action in actions:
+                    branch = deepcopy(world, {id(world._textures): world._textures})
+                    frame, reward, done, _ = branch.step(action)
+                    window = histories[seed][1:] + [frame[:63, :63]]
+                    results[action] = float(reward), window, None if done else freeze(branch, window)
+                output[seed] = results
+        elif command == "score_previews" and replayable:
+            output = {}
+            for seed, previews in inputs.items():
+                output[seed] = {}
+                for action, (state, plans) in previews.items():
+                    branch, window = thaw(state, worlds[seed]._textures)
+                    # Reuse common action prefixes within this cloned world.
+                    output[seed][action] = run_branches(branch, window, plans, gamma)
         elif command == "context":
             output = {seed: dreamer_context(worlds[seed]) for seed in inputs}
         elif command == "step":
