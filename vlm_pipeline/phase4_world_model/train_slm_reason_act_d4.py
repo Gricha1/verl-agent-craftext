@@ -80,7 +80,7 @@ class SLMReasonAct(SLMRecon):
         """Embeddings of the prompt: pre text, latents (+ Dreamer h tokens) + readouts, post text (task, padded)
         -> (embeds, mask, readout slice)."""
         B = Z.shape[0]
-        e = self.adapter(Z) + self.slot + self.index
+        e = self.visual_tokens(Z)
         parts = [self.embed(pre).expand(B, -1, -1), e.reshape(B, -1, e.shape[-1])]
         if self.n_h:
             parts.append(self.h_adapter(Hd.float()) + self.h_slot)
@@ -90,6 +90,9 @@ class SLMReasonAct(SLMRecon):
         start = sum(lengths[:-2])
         return torch.cat([p.float() for p in parts], 1), mask, slice(start, start + self.R)
 
+    def visual_tokens(self, Z):
+        return self.adapter(Z) + self.slot + self.index
+
     def recon(self, h, sl):
         zhat = torch.tanh(self.head(h[:, sl]))
         B = h.shape[0]
@@ -97,7 +100,8 @@ class SLMReasonAct(SLMRecon):
             return zhat.view(B, self.w, self.n_lat, self.d_lat)
         return zhat.view(B, self.n_lat, self.w, self.d_lat).transpose(1, 2)
 
-    def forward(self, Z, pre, post, post_mask, target, target_mask, Hd=None, return_value_logits=False):
+    def forward(self, Z, pre, post, post_mask, target, target_mask, Hd=None, return_value_logits=False,
+                return_action_values=False):
         emb, mask, sl = self.prefix(Z, pre, post, post_mask, Hd)
         P = emb.shape[1]
         x = torch.cat([emb, self.embed(target).float()], 1)
@@ -107,6 +111,8 @@ class SLMReasonAct(SLMRecon):
         value = (self.value_head.logits(value_state) if return_value_logits
                  else self.value_head(value_state).squeeze(-1).float())
         logits = self.lm_head(h[:, P - 1:-1]).float()             # predicts target[0..L-1]
+        if return_action_values:
+            return self.recon(h, sl), logits, value, self.action_value_head(value_state).float()
         return self.recon(h, sl), logits, value
 
     @torch.no_grad()
@@ -131,9 +137,50 @@ class SLMReasonAct(SLMRecon):
         return torch.stack(written, 1)
 
 
+class SLMCrafterRGB(SLMReasonAct):
+    """Trainable visual encoder for four real 63×63 RGB observations."""
+
+    def __init__(self, lm, readout):
+        super().__init__(lm, readout)
+        width = lm.config.hidden_size
+        self.adapter = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=7, stride=7),
+            nn.GELU(),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.AdaptiveAvgPool2d((8, 8)),
+            nn.Conv2d(64, width, kernel_size=1),
+        )
+        del self.head
+
+    def visual_tokens(self, frames):
+        batch, time, height, width, channels = frames.shape
+        images = frames.reshape(batch * time, height, width, channels).permute(0, 3, 1, 2)
+        features = self.adapter(images.to(dtype=torch.float32) / 255)
+        return features.flatten(2).transpose(1, 2).reshape(batch, time, self.n_lat, -1) + self.slot + self.index
+
+    def recon(self, h, sl):
+        return None
+
+    def add_action_value_head(self):
+        width = self.embed.embedding_dim
+        self.action_value_head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, len(NAMES)))
+        self.action_value_head.to(self.embed.weight.device)
+
+
+def conservative_q_loss(action_values, action, target, valid):
+    action = torch.where(valid.bool(), action, 0)
+    logged_q = action_values.gather(1, action[:, None]).squeeze(1)
+    weight = valid.sum().clamp_min(1)
+    regression = ((logged_q - target).square() * valid).sum() / weight
+    penalty = ((action_values.logsumexp(dim=1) - logged_q) * valid).sum() / weight
+    return regression, penalty
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--tok", required=True)
+    p.add_argument("--tok", default="")
+    p.add_argument("--rgb-policy", action="store_true", help="Train directly on four RGB frames with a trainable CNN")
     p.add_argument("--init-checkpoint", required=True, help="initial_random of the SLM (architecture and random weights)")
     p.add_argument("--text-tokenizer", required=True, help="dir with the tokenizer of the reasoning data (wood2200 SLM)")
     p.add_argument("--raw-data", default="")
@@ -158,6 +205,8 @@ def main():
     p.add_argument("--value-loss", choices=("mse", "hl-gauss"), default="mse")
     p.add_argument("--value-gae-lambda", type=float, default=None)
     p.add_argument("--value-gae-horizon", type=int, default=32)
+    p.add_argument("--value-gae-chunk", type=int, default=128, help="bootstrap states per inference batch")
+    p.add_argument("--cql-alpha", type=float, default=0.0, help="conservative penalty in the RGB scalar GAE auxiliary Q loss")
     p.add_argument("--seed", type=int, default=7950)
     p.add_argument("--latent-cache", default="")
     p.add_argument("--mmap-frames", action="store_true", help="read reconstruction targets from the mapped dataset")
@@ -172,7 +221,18 @@ def main():
                    "with an HL-Gauss value head, trained on the value targets only (cross-entropy), as the ZeroHero critic")
     p.add_argument("--dreamer-h", default="", help="dir with h_train.pt / h_val.pt (cache_dreamer_h.py): Dreamer 4 h_t tokens")
     a = p.parse_args()
+    if a.rgb_policy:
+        if not a.frame_labels or not a.plan or any((a.tok, a.latent_cache, a.dreamer_h, a.critic_from, a.from_run)):
+            p.error("--rgb-policy requires Crafter frame labels and plans and uses its own trainable visual encoder")
+    elif not a.tok:
+        p.error("--tok is required for the Dreamer policy")
     joint_hl = a.value_loss == "hl-gauss"
+    if a.value_gae_chunk < 1:
+        p.error("--value-gae-chunk must be positive")
+    if not np.isfinite(a.cql_alpha) or a.cql_alpha < 0 or (a.cql_alpha and (
+            not a.rgb_policy or joint_hl or a.value_gae_lambda is None)):
+        p.error("--cql-alpha must be nonnegative and requires RGB scalar GAE when enabled")
+    cql = a.cql_alpha > 0
     if a.resume_checkpoint and a.from_run:
         p.error("--resume-checkpoint restores the existing training state")
     if a.value_gae_lambda is not None:
@@ -181,10 +241,7 @@ def main():
         if not a.frame_labels or a.from_run or a.critic_from:
             p.error("GAE requires joint training from scratch with Crafter --frame-labels")
     sys.path.insert(0, f"{a.repo}/vlm_pipeline/phase4_world_model")
-    from imagine_eval import classify_tiles, tile_prototypes
     from train_slm_world_model import ACTIONS, add_value_targets, load_episodes
-    from dreamer4.models.tokenizer import FrozenTokenizer
-    from dreamer4.train.perceptual import LpipsPerceptual
     from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
 
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -192,10 +249,15 @@ def main():
     (out / "args.json").write_text(json.dumps(saved_args, indent=1))
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = torch.device("cuda")
-    tok = FrozenTokenizer(a.tok, history=4, device=device)
-    lpips = None if a.critic_from else LpipsPerceptual(net="alex", up=128).to(device)
-    protos, index, names = tile_prototypes()
-    protos, index, names = torch.from_numpy(protos).to(device), torch.from_numpy(index).to(device), list(names)
+    if not a.rgb_policy:
+        from imagine_eval import classify_tiles, tile_prototypes
+        from dreamer4.models.tokenizer import FrozenTokenizer
+        from dreamer4.train.perceptual import LpipsPerceptual
+
+        tok = FrozenTokenizer(a.tok, history=4, device=device)
+        lpips = None if a.critic_from else LpipsPerceptual(net="alex", up=128).to(device)
+        protos, index, names = tile_prototypes()
+        protos, index, names = torch.from_numpy(protos).to(device), torch.from_numpy(index).to(device), list(names)
     text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer) / "tokenizer.json"))
     enc = lambda s: text.encode(s, add_special_tokens=False)
     unk = text.convert_tokens_to_ids(text.unk_token) if text.unk_token else None
@@ -277,6 +339,27 @@ def main():
                 for line in labels:
                     r = json.loads(line); lab[r["row"]] = r["reasoning"]
         rows, texts = [], []
+        if a.rgb_policy:
+            # Keep only one tokenizer batch as Python objects for the 3M-frame corpus.
+            packed_targets = np.zeros((N, a.max_target), dtype=np.int16)
+            packed_targets[:, 0] = EOS
+            lengths = np.ones(N, dtype=np.int16)
+            long_count = 0
+
+            def flush_targets():
+                nonlocal long_count
+                if not rows:
+                    return
+                for r, tokens in zip(rows, text(texts, add_special_tokens=False)["input_ids"], strict=True):
+                    n_tokens = len(tokens) + 1
+                    if n_tokens > a.max_target:
+                        long_count += 1
+                        continue
+                    packed_targets[r, :n_tokens] = [*tokens, EOS]
+                    lengths[r] = n_tokens
+                rows.clear()
+                texts.clear()
+
         for s, n in zip(man["starts"], man["lengths"]):
             G, ended = 0.0, bool(died[s + n - 1])
             for t in range(n - 2, -1, -1):   # rewards[s + t] is the reward of the action in frame t; the last frame has none
@@ -289,9 +372,21 @@ def main():
                     nxt = acts[s + t:min(s + t + max(a.plan, 1), s + n - 1)]
                     act = (f"<plan>{', '.join(NAMES[x] for x in nxt)}</plan>" if a.plan else f"<action>{NAMES[nxt[0]]}</action>")
                     rows.append(s + t); texts.append(f"<reasoning>\n{lab[s + t]}\n</reasoning>\n{act}")
+                    if a.rgb_policy and len(rows) == 4096:
+                        flush_targets()
         if a.critic_from:
             return (torch.zeros(N, dtype=torch.long, device=device), torch.from_numpy(value).to(device),
                     torch.from_numpy(vmask).to(device), None, None, None, None)
+        if a.rgb_policy:
+            flush_targets()
+            has_text = lengths > 1
+            width = int(lengths.max())
+            valid_tokens = np.arange(width, dtype=np.int16) < lengths[:, None]
+            print(tag, "frames", N, "with reasoning", int(has_text.sum()), "longer than",
+                  a.max_target, "tokens", long_count, "value targets", int(vmask.sum()), flush=True)
+            arrays = (np.zeros(N, np.int64), value, vmask, packed_targets[:, :width], valid_tokens,
+                      has_text.astype(np.float32), acts)
+            return tuple(torch.from_numpy(array).to(device) for array in arrays)
         ids = text(texts, add_special_tokens=False)["input_ids"]
         targets, has = [[EOS] for _ in range(N)], np.zeros(N, np.float32)
         long_ = 0
@@ -306,8 +401,11 @@ def main():
     data = {}
     for tag, root in (("train", a.train), ("val", a.val)):
         frames, starts, lengths = load_split(root)
-        cache = Path(a.latent_cache) / f"z_{tag}.pt" if a.latent_cache else None
-        z, x, first = encode_split(tok, frames, starts, lengths, device, cache, mapped_frames=a.mmap_frames)
+        if a.rgb_policy:
+            z, x, first = frames, None, np.repeat(np.asarray(starts, dtype=np.int64), lengths)
+        else:
+            cache = Path(a.latent_cache) / f"z_{tag}.pt" if a.latent_cache else None
+            z, x, first = encode_split(tok, frames, starts, lengths, device, cache, mapped_frames=a.mmap_frames)
         data[tag] = (z, x, first, *(frame_split_data if a.frame_labels else split_data)(root, tag))
         if tag == "val":   # end (exclusive) of each frame's episode, for the teacher's next actions
             vend = torch.cat([torch.full((n,), s + n, dtype=torch.long) for s, n in
@@ -326,11 +424,21 @@ def main():
     val_idx = torch.randperm(len(zv), generator=gen)[:a.val_samples].to(device)
     vmean = float((vt * mt).sum() / mt.sum())
 
-    lm = AutoModelForCausalLM.from_pretrained(a.init_checkpoint, dtype=torch.float32)
+    if a.rgb_policy:
+        from transformers import AutoConfig
+
+        lm_config = AutoConfig.from_pretrained(a.init_checkpoint)
+        lm_config.vocab_size = len(text)
+        lm = AutoModelForCausalLM.from_config(lm_config)
+    else:
+        lm = AutoModelForCausalLM.from_pretrained(a.init_checkpoint, dtype=torch.float32)
     lm.resize_token_embeddings(len(text))
     nn.init.normal_(lm.get_input_embeddings().weight, std=lm.config.initializer_range)   # new vocabulary, random rows
     lm.tie_weights()
-    model = SLMReasonAct(lm, a.readout, n_h=n_h, d_h=d_h).to(device)
+    if a.rgb_policy:
+        model = SLMCrafterRGB(lm, a.readout).to(device)
+    else:
+        model = SLMReasonAct(lm, a.readout, n_h=n_h, d_h=d_h).to(device)
     if a.from_run:
         state = torch.load(Path(a.from_run) / "latest.pt", map_location="cpu", weights_only=False)
         sd = {k: v for k, v in state["model"].items() if "embed_tokens" not in k}   # its embeddings were never used
@@ -349,6 +457,11 @@ def main():
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             attach(model)
         print("joint Stage 1: HL-Gauss Value", model.value_head.cfg, flush=True)
+    if cql:
+        # Preserve the shared initialization and first sampled batch for the GAE comparison.
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            model.add_action_value_head()
+        print(f"RGB conservative Q auxiliary alpha={a.cql_alpha} actions={len(NAMES)}", flush=True)
     n_par = sum(v.numel() for v in model.parameters())
     print(f"parameters {n_par/1e6:.2f}M, vocabulary {len(text)}, prompt {pre.shape[1]}+{256 + n_h + a.readout}+{Lp} tokens", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.1)
@@ -359,6 +472,13 @@ def main():
     def to_img(x):
         return x.permute(0, 3, 1, 2).float() / 255
 
+    def visual_windows(observations, first, idx):
+        if not a.rgb_policy:
+            return windows(observations, first, idx)
+        rows = idx.cpu().numpy()
+        back = np.maximum(rows[:, None] - np.arange(3, -1, -1), first[rows, None])
+        return torch.from_numpy(np.ascontiguousarray(observations[back, :63, :63])).to(device)
+
     def batch_inputs(idx, T, TM, g):
         w = int(TM[idx].sum(1).max())
         return post_ids[g[idx]], post_mask[g[idx]], T[idx, :w].long(), TM[idx, :w].long()
@@ -367,37 +487,52 @@ def main():
     def evaluate(step):
         model.eval()
         s = dict(mse=0.0, lpips=0.0, nll=0.0, tok=0.0, tok_acc=0.0); n = 0
-        vse = vn = vconst = value_ce = 0.0
+        vse = vn = vconst = value_ce = q_mse = q_gap = 0.0
         hit = {o: 0 for o in OBJECTS}; real_n = {o: 0 for o in OBJECTS}
         for st in range(0, len(val_idx), 128):
             idx = val_idx[st:st + 128]
-            Z = windows(zv, fv, idx); x = to_img(xv[idx.cpu()].to(device))
+            Z = visual_windows(zv, fv, idx)
             po, pm, tg, tm = batch_inputs(idx, Tv, TMv, gv)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                zhat, logits, value = model(Z, pre, po, pm, tg, tm, Hd=HD(hV, idx), return_value_logits=joint_hl)
-                xh = decode(tok, zhat.float()).float()
+                output = model(Z, pre, po, pm, tg, tm, Hd=HD(hV, idx), return_value_logits=joint_hl,
+                               return_action_values=cql)
+            zhat, logits, value = output[:3]
             b = len(idx); n += b
-            s["mse"] += F.mse_loss(xh, x).item() * b; s["lpips"] += lpips(xh, x).item() * b
+            if not a.rgb_policy:
+                x = to_img(xv[idx.cpu()].to(device))
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    xh = decode(tok, zhat.float()).float()
+                s["mse"] += F.mse_loss(xh, x).item() * b; s["lpips"] += lpips(xh, x).item() * b
             lm_mask = tm.bool() & Hv[idx].bool()[:, None]
             ce = F.cross_entropy(logits.transpose(1, 2), tg, reduction="none")
             s["nll"] += float((ce * lm_mask).sum()); s["tok"] += float(lm_mask.sum())
             s["tok_acc"] += float(((logits.argmax(-1) == tg) & lm_mask).sum())
             m = mv[idx]
+            if cql:
+                q_error, gap = conservative_q_loss(output[3], Av[idx], vv[idx], m)
+                q_mse += float(q_error) * float(m.sum())
+                q_gap += float(gap) * float(m.sum())
             if joint_hl:
                 value_ce += float(model.value_head.loss(value, vv[idx], m)) * float(m.sum())
                 value = model.value_head.mean(value)
             vse += float(((value - vv[idx]) ** 2 * m).sum()); vconst += float(((vmean - vv[idx]) ** 2 * m).sum()); vn += float(m.sum())
-            real, pred = classify_tiles(x, protos, index)[0], classify_tiles(xh, protos, index)[0]
-            for o in OBJECTS:
-                c = names.index(o); r = real == c
-                real_n[o] += int(r.sum()); hit[o] += int(((pred == c) & r).sum())
-        res = dict(mse=s["mse"] / n, lpips=s["lpips"] / n, text_nll=s["nll"] / max(s["tok"], 1), text_token_acc=s["tok_acc"] / max(s["tok"], 1))
-        res["psnr"] = float(10 * np.log10(1 / max(res["mse"], 1e-10)))
+            if not a.rgb_policy:
+                real, pred = classify_tiles(x, protos, index)[0], classify_tiles(xh, protos, index)[0]
+                for o in OBJECTS:
+                    c = names.index(o); r = real == c
+                    real_n[o] += int(r.sum()); hit[o] += int(((pred == c) & r).sum())
+        res = dict(text_nll=s["nll"] / max(s["tok"], 1), text_token_acc=s["tok_acc"] / max(s["tok"], 1))
+        if not a.rgb_policy:
+            res.update(mse=s["mse"] / n, lpips=s["lpips"] / n,
+                       psnr=float(10 * np.log10(1 / max(s["mse"] / n, 1e-10))))
         res["value_mse"] = vse / max(vn, 1); res["value_mse_const"] = vconst / max(vn, 1)
         if joint_hl:
             res["value_ce"] = value_ce / max(vn, 1)
-        for o in OBJECTS:
-            res[f"slm_recall_{o}"] = hit[o] / max(real_n[o], 1)
+        if cql:
+            res.update(q_mc_mse=q_mse / max(vn, 1), cql_penalty=q_gap / max(vn, 1))
+        if not a.rgb_policy:
+            for o in OBJECTS:
+                res[f"slm_recall_{o}"] = hit[o] / max(real_n[o], 1)
         # greedy generation: is the action inside <action></action> the teacher's?
         gi = val_idx[:a.generate_samples]
         ok = parsed = 0; examples = []
@@ -406,7 +541,7 @@ def main():
         for st in range(0, len(gi), 128):
             idx = gi[st:st + 128]
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                ids = model.generate(windows(zv, fv, idx), pre, post_ids[gv[idx]], post_mask[gv[idx]],
+                ids = model.generate(visual_windows(zv, fv, idx), pre, post_ids[gv[idx]], post_mask[gv[idx]],
                                      max_tokens=a.gen_tokens or 80 + 6 * a.plan, Hd=HD(hV, idx))
             for i, row in enumerate(ids.tolist()):
                 row = row[:row.index(EOS)] if EOS in row else row
@@ -470,7 +605,8 @@ def main():
         if not 0 <= step < a.steps:
             raise ValueError(f"Checkpoint step {step} is outside the requested training schedule")
         if (state["tasks"] != tasks or bool(state.get("critic_hl")) != (joint_hl or bool(a.critic_from))
-                or bool(state.get("critic_from")) != bool(a.critic_from)):
+                or bool(state.get("critic_from")) != bool(a.critic_from)
+                or state["args"].get("cql_alpha", 0.0) != a.cql_alpha):
             raise ValueError("Checkpoint task definitions or critic architecture differ")
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
@@ -553,11 +689,11 @@ def main():
         v = torch.zeros_like(r)
         if states.numel():
             values = []
-            for chunk in states.split(128):
+            for chunk in states.split(a.value_gae_chunk):
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    emb, mask, _ = model.prefix(windows(zt, ft, chunk), pre,
+                    emb, mask, _ = model.prefix(visual_windows(zt, ft, chunk), pre,
                                                 post_ids[gt[chunk]], post_mask[gt[chunk]], Hd=HD(hT, chunk))
-                    h = model.backbone(inputs_embeds=emb, attention_mask=mask).last_hidden_state
+                    h = model.backbone(inputs_embeds=emb, attention_mask=mask, use_cache=False).last_hidden_state
                     values.append(model.value_head(h[:, -1]).squeeze(-1).float())
             v[bootstrap] = torch.cat(values)[inverse]
         return (r * discounts + v * value_weights).sum(dim=1)
@@ -565,7 +701,7 @@ def main():
     ema = {}
     step, t0 = 0, time.time()
     start_step = step
-    run = {k: 0.0 for k in ("rec", "text", "val")}
+    run = {k: 0.0 for k in ("rec", "text", "val", "q", "cql_penalty")}
     model.train()
     best = None
     if a.resume_checkpoint:
@@ -579,21 +715,30 @@ def main():
         opt.zero_grad(set_to_none=True)
         for _ in range(a.accum):   # a.batch examples per optimizer step, in a.accum micro-batches
             idx = torch.randint(0, len(zt), (a.batch // a.accum,), device=device)
-            Z = windows(zt, ft, idx)
-            x = to_img(xt[idx.cpu()].to(device, non_blocking=True))
+            Z = visual_windows(zt, ft, idx)
             po, pm, tg, tm = batch_inputs(idx, Tt, TMt, gt)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                zhat, logits, value = model(Z, pre, po, pm, tg, tm, Hd=HD(hT, idx), return_value_logits=joint_hl)
-                xh = decode(tok, zhat).float()
+                output = model(Z, pre, po, pm, tg, tm, Hd=HD(hT, idx), return_value_logits=joint_hl,
+                               return_action_values=cql)
+            zhat, logits, value = output[:3]
             lm_mask = (tm.bool() & Ht[idx].bool()[:, None]).float()
             ce = F.cross_entropy(logits.transpose(1, 2), tg, reduction="none")
             target = vt[idx] if a.value_gae_lambda is None else gae_target(idx)
             vm = mt[idx]
             value_loss = (model.value_head.loss(value, target, vm) if joint_hl
                           else ((value - target) ** 2 * vm).sum() / vm.sum().clamp_min(1))
-            terms = dict(rec=F.mse_loss(xh, x) + a.lpips_weight * lpips(xh, x),
-                         text=(ce * lm_mask).sum() / lm_mask.sum().clamp_min(1),
-                         val=value_loss)
+            terms = {}
+            if not a.rgb_policy:
+                x = to_img(xt[idx.cpu()].to(device, non_blocking=True))
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    xh = decode(tok, zhat).float()
+                terms["rec"] = F.mse_loss(xh, x) + a.lpips_weight * lpips(xh, x)
+            terms["text"] = (ce * lm_mask).sum() / lm_mask.sum().clamp_min(1)
+            terms["val"] = value_loss
+            if cql:
+                q_error, penalty = conservative_q_loss(output[3], At[idx], target, vm)
+                terms["q"] = 0.5 * q_error + a.cql_alpha * penalty
+                run["cql_penalty"] += penalty.item() / a.accum
             loss = 0.0
             for k, v in terms.items():
                 ema[k] = v.item() if k not in ema else .99 * ema[k] + .01 * v.item()
@@ -604,8 +749,10 @@ def main():
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step(); step += 1
         if step % 100 == 0:
-            print(f"step {step} rec {run['rec']/100:.5f} text_ce {run['text']/100:.4f} {value_metric} {run['val']/100:.5f} "
-                  f"lr {lr_at(step):.2e} gnorm {gn.item():.2f} {(step-start_step)/(time.time()-t0):.2f} it/s", flush=True)
+            reconstruction = "" if a.rgb_policy else f"rec {run['rec']/100:.5f} "
+            q_terms = f" q_loss {run['q']/100:.5f} cql_penalty {run['cql_penalty']/100:.5f}" if cql else ""
+            print(f"step {step} {reconstruction}text_ce {run['text']/100:.4f} {value_metric} {run['val']/100:.5f} "
+                  f"lr {lr_at(step):.2e} gnorm {gn.item():.2f}{q_terms} {(step-start_step)/(time.time()-t0):.2f} it/s", flush=True)
             run = {k: 0.0 for k in run}
         if step % a.eval_every == 0 or step == a.steps:
             res = evaluate(step)
@@ -623,6 +770,7 @@ def main():
             if is_best:
                 targets.append(out / "best.pt")
             save_training_state(state, targets)
+    print(f"CUDA_PEAK_MIB {torch.cuda.max_memory_reserved() / 2**20:.0f}", flush=True)
     print("TRAIN_DONE", step, flush=True)
 
 

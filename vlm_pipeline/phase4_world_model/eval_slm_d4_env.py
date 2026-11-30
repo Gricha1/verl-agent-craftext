@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from hashlib import sha256
 import json
 import os
 import sys
@@ -110,6 +111,7 @@ def main():
     p.add_argument("--verl-actor", default="", help="single-rank veRL actor model weights")
     p.add_argument("--joint-snapshot", default="", help="Dreamer/tokenizer/critic snapshot for the selected actor")
     p.add_argument("--record-episode", default="", help="folder for every candidate and real/dream frames at every step")
+    p.add_argument("--replay-states", default="", help="Crafter state-bank manifest for independent plan generation")
     p.add_argument("--dump-dir", default="", help="dir: per episode (written when it ends) every step's real frame, all N plan "
                    "texts with their scores, the chosen one, and the decoded Dreamer dreams of the best and the worst plan")
     p.add_argument("--extra-critics", default="", help="comma-separated SLM critic checkpoints (scalar or HL-Gauss) whose values "
@@ -138,15 +140,44 @@ def main():
     for key, value in fixed.items():
         if getattr(a, key) != value:
             p.error(f"{a.protocol} fixes --{key.replace('_', '-')} to {value!r}")
-    recording = None
+    recordings = {}
+    state_replay = {}
+    bank_path = None
     if a.record_episode:
         lo, hi = map(int, a.seeds.split(":"))
-        if (a.game, hi - lo, a.execute, a.dream_samples, a.score) != ("crafter", 1, 1, 1, "reward") or not a.imagine or a.plans < 2:
-            p.error("Episode recording needs one Crafter world, replanning, one dream per candidate and reward scoring")
+        if (a.game, a.execute, a.dream_samples, a.score) != ("crafter", 1, 1, "reward") or not a.imagine or a.plans < 2:
+            p.error("Episode recording needs Crafter, replanning, one dream per candidate and reward scoring")
         from crafter_episode_recording import EpisodeRecording
 
-        recording = EpisodeRecording(a.record_episode, lo, a.horizon, a.max_steps)
+        if a.replay_states:
+            if a.plans != 8 or a.keep_previous:
+                p.error("State bank scoring requires exactly eight freshly generated candidates")
+            manifest = Path(a.replay_states)
+            payload = json.loads(manifest.read_bytes())
+            episodes = payload.get("episodes", [payload])
+            if payload.get("protocol") == "rebuilt-crafter-states":
+                bank_path = manifest.parent
+                from crafter_state_bank import restore
+            if [row["seed"] for row in episodes] != list(range(lo, hi)):
+                p.error("Replay seeds differ from the requested worlds")
+            for lane, row in enumerate(episodes):
+                limit = len(row["actions"])
+                if not 0 < limit <= a.max_steps or len(row["rgb_sha256"]) != limit:
+                    p.error("Inconsistent length in state bank")
+                if bank_path is not None and len(row["snapshot_sha256"]) != limit:
+                    p.error("A state snapshot is required for each starting frame")
+                state_replay[lane] = row
+                out = Path(a.record_episode) / row["recording"] if bank_path else Path(a.record_episode)
+                recordings[lane] = EpisodeRecording(out, row["seed"], a.horizon, limit)
+            if not bank_path and hi - lo != 1:
+                p.error("Archived action-only replay requires one world")
+        elif hi - lo == 1:
+            recordings[0] = EpisodeRecording(a.record_episode, lo, a.horizon, a.max_steps)
+        else:
+            p.error("Recording multiple Crafter worlds requires a state bank")
         a.counterfactual = 1
+    elif a.replay_states:
+        p.error("--replay-states requires --record-episode")
     if a.joint_snapshot and not (a.critic and a.imagine and a.dyn and a.heads):
         p.error("--joint-snapshot requires the critic architecture, --imagine, --dyn and --heads")
     t_start = time.time()
@@ -156,11 +187,16 @@ def main():
     state = torch.load(run / "run" / ("checkpoints" if a.checkpoint.startswith("step_") else "") / a.checkpoint,
                        map_location="cpu", weights_only=False)
     cfg = state["args"]
-    sys.path.insert(0, f"{cfg['repo']}/vlm_pipeline/phase4_world_model")
-    from train_slm_reason_act_d4 import EOS, NAMES, SYSTEM, SYSTEM_PLAN, SLMReasonAct, parse_action, parse_plan
+    rgb_policy = cfg.get("rgb_policy", False)
+    scripts = f"{cfg['repo']}/vlm_pipeline/phase4_world_model"
+    if rgb_policy:
+        sys.path.append(scripts)
+    else:
+        sys.path.insert(0, scripts)
+    from train_slm_reason_act_d4 import EOS, NAMES, SYSTEM, SYSTEM_PLAN, SLMCrafterRGB, SLMReasonAct, parse_action, parse_plan
     from hl_critic import attach_for
     from dreamer4.models.tokenizer import FrozenTokenizer
-    from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
+    from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedTokenizerFast
     K = cfg.get("plan", 0)
     H = a.horizon or K
     if a.imagine and not K:
@@ -168,11 +204,25 @@ def main():
     need_world = a.imagine or bool(a.heads)
     text = PreTrainedTokenizerFast(tokenizer_file=str(Path(cfg["text_tokenizer"]) / "tokenizer.json"))
     enc = lambda s: text.encode(s, add_special_tokens=False)
-    lm = AutoModelForCausalLM.from_pretrained(cfg["init_checkpoint"], dtype=torch.float32)
-    lm.resize_token_embeddings(len(text)); lm.tie_weights()
     n_h = int(state["model"]["h_slot"].shape[0]) if "h_slot" in state["model"] else 0
     d_h = int(state["model"]["h_adapter.0.weight"].shape[1]) if n_h else 0
-    model = SLMReasonAct(lm, cfg["readout"], n_h=n_h, d_h=d_h).to(device)
+    if rgb_policy:
+        if (a.game != "crafter" or not a.imagine or a.score != "reward" or not a.tok or not a.dyn or not a.heads
+                or a.decode != "topk" or a.top_k != 20 or a.temperature != 1 or a.plans != 8 or K != 16 or H != 8
+                or len(state["tasks"]) != 1 or cfg.get("cql_alpha", 0) > 0 or a.chunk < 8
+                or any((a.critic, a.extra_critics, a.verl_actor, a.joint_snapshot, a.value_ensemble, a.value_mix,
+                        a.counterfactual, a.record_episode, a.greedy_candidate, a.keep_previous))):
+            p.error("RGB evaluation requires one Crafter task, eight top-k plans, RGB Value, and explicit Dreamer checkpoints")
+        from eval_slm_rgb_env import sample_plans
+
+        lm_config = AutoConfig.from_pretrained(cfg["init_checkpoint"])
+        lm_config.vocab_size = len(text)
+        model = SLMCrafterRGB(AutoModelForCausalLM.from_config(lm_config), cfg["readout"]).to(device)
+        planning_rng = torch.Generator(device=device).manual_seed(a.seed)
+    else:
+        lm = AutoModelForCausalLM.from_pretrained(cfg["init_checkpoint"], dtype=torch.float32)
+        lm.resize_token_embeddings(len(text)); lm.tie_weights()
+        model = SLMReasonAct(lm, cfg["readout"], n_h=n_h, d_h=d_h).to(device)
     attach_for(model, state).load_state_dict(state["model"]); model.eval()
     if a.verl_actor:
         actor = torch.load(a.verl_actor, map_location="cpu", weights_only=True)
@@ -245,7 +295,7 @@ def main():
         raise ValueError("--score reward needs --heads")
     conditioned = need_world and hasattr(dyn, "crafter_text")
     if conditioned:
-        if a.game != "crafter" or not a.heads or ctx != 3 or a.counterfactual:
+        if a.game != "crafter" or not a.heads or ctx != 3 or (a.counterfactual and not state_replay):
             raise ValueError("Text-conditioned evaluation needs Crafter, reward heads, and a four-slot window")
         from crafter_balrog_text import frame_info, relative_frame
         from dreamer4.crafter_text import bind
@@ -390,12 +440,28 @@ def main():
                                              None if Hd is None else Hd[s:s + a.chunk])
                     hh = cr.backbone(inputs_embeds=emb, attention_mask=mask).last_hidden_state
                     values = cr.value_head(hh[:, -1]).float()
-                    vk.append(cr.value_head.mean(values) if hasattr(cr.value_head, "centers") else values.squeeze(-1))
+                    vk.append(values.squeeze(-1))
                 if ci == 0:
                     hs.append(hh[:, -1])
             vk = torch.stack(vk)
             vs.append(vk.mean(0) - a.critic_pessimism * vk.std(0) if len(critics) > 1 else vk[0])
         return (torch.cat(vs), torch.cat(hs)) if hidden else torch.cat(vs)
+
+    @torch.no_grad()
+    def rgb_end_values(latents, real_rgb, lengths, tasks_for_plans):
+        values = []
+        four = torch.arange(4, device=device)
+        chunk = max(1, min(32, a.chunk // H))
+        for s in range(0, len(latents), chunk):
+            part = slice(s, s + chunk)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                generated = tok.decode_latents(latents[part])[:, 4:]
+            generated = (generated.float().permute(0, 1, 3, 4, 2).clamp(0, 1) * 255).round().to(torch.uint8)
+            sequence = torch.cat((real_rgb[part], generated), dim=1)
+            rows = torch.arange(len(sequence), device=device)[:, None]
+            windows = sequence[rows, lengths[part, None] + four]
+            values.append(value_of(windows, tasks_for_plans[part]))
+        return torch.cat(values)
 
     @torch.no_grad()
     def dream(zc, acts, prior=None, memory=None):
@@ -504,7 +570,8 @@ def main():
         if crafter_env:
             import copy
             for f, l in enumerate(lanes_c):
-                e = copy.deepcopy(envs[l])
+                env = envs[l]
+                e = copy.deepcopy(env, {id(env._textures): env._textures} if bank_path else None)
                 for k in range(Ls[f]):
                     o, rr, dd, info = e.step(int(pa_np[f, k]))
                     r_real[f, k] = rr; frames[f].append(torch.from_numpy(np.ascontiguousarray(o[:63, :63])).to(device))
@@ -579,8 +646,8 @@ def main():
                 tl = float(a.gamma ** (e + 1) * end_val[f]) if e >= 0 else float(a.gamma ** Ls[f] * Vr[f])
                 rec["real"].append(rr + tl); rec["real_r"].append(rr); rec["real_tail"].append(tl)
                 rec["end"].append("none" if e < 0 else ("success" if end_val[f] > 0 else "death"))
-            if recording:
-                lane = lanes_c[fs[0]]
+            lane = lanes_c[fs[0]]
+            if recording := recordings.get(lane):
                 rec["before"] = {
                     "inventory": {key: int(value) for key, value in envs[lane]._player.inventory.items()},
                     "achievements": sorted(unlocked[lane]),
@@ -613,7 +680,19 @@ def main():
             out.append(rec)
         return out
 
+    limits = np.array([len(state_replay[lane]["actions"]) if lane in state_replay else a.max_steps
+                       for lane in range(L)])
     for t in range(a.max_steps):
+        if state_replay:
+            for lane in np.flatnonzero(active):
+                row = state_replay[lane]
+                if bank_path:
+                    snapshot = bank_path / row["recording"] / f"{t:04d}.state"
+                    envs[lane], obs[lane] = restore(snapshot, row["snapshot_sha256"][t], envs[lane]._textures)
+                frame = np.ascontiguousarray(obs[lane, :63, :63])
+                if sha256(frame.tobytes()).hexdigest() != row["rgb_sha256"][t]:
+                    raise ValueError(f"Replay differs from saved Crafter state at seed {row['seed']}, step {t + 1}")
+            unparsed_before = unparsed.copy()
         if conditioned:
             contexts = np.zeros((L, 66), dtype=np.int32)
             for lane in np.flatnonzero(active):
@@ -664,7 +743,15 @@ def main():
         if a.greedy_candidate:
             greedy_rows[::N] = True
         t1 = time.time()
-        answers = sample_text(rows_Z, rows_g, greedy_rows, None if Hnow is None else Hnow.repeat_interleave(N, 0)) if A else []
+        if rgb_policy and A:
+            rgb = torch.stack([xs[max(0, t - 3 + j)][idx] for j in range(4)], dim=1)
+            sampled = sample_plans(model, rgb, pre, post_ids[:1], text, planning_rng,
+                                   min(a.chunk, 256), max_tokens, keep_tokens=True)
+            answers = [text.decode(row[:-1] if row[-1] == EOS else row)
+                       for group in sampled for row, _ in group]
+            answer_entropy[:] = [None] * (A * N)
+        else:
+            answers = sample_text(rows_Z, rows_g, greedy_rows, None if Hnow is None else Hnow.repeat_interleave(N, 0)) if A else []
         timing["text"] += time.time() - t1
         cands = []                                                              # per active lane: list of (plan, source)
         cand_ent = [answer_entropy[j * N:(j + 1) * N] for j in range(A)] if A else []
@@ -708,13 +795,17 @@ def main():
             timing["dream"] += time.time() - t2
             t3 = time.time()
             S = torch.cat([Zt[lane_of], d], 1)                                  # [C, 4 + H, 64, 16]
-            Wk = torch.stack([S[:, k:k + 4] for k in range(1, H + 1)], 1)       # [C, H, 4, 64, 16]
             if a.heads:   # Dreamer agent tokens of every imagined window: reward head, and the SLM's h input
                 into = torch.cat([into_real[lane_of], acts[:, ctx - 1:]], 1)    # actions into S[1..3 + H]
                 Himg, rk, pk = agent_scan(S, into, fresh_real + [True] * H, g_of_lane[idx][lane_of],
                                           list(range(1, H + 1)), candidate_prior, candidate_memory)
-            v = value_of(Wk.flatten(0, 1), g_of_lane[idx][lane_of].repeat_interleave(H, 0),
-                         Himg.flatten(0, 1) if n_h else None, hidden=bool(a.value_ensemble))
+            if rgb_policy:
+                endpoint = rgb_end_values(S, rgb[lane_of], valid.sum(1), g_of_lane[idx][lane_of])
+                v = endpoint[:, None].expand(-1, H)
+            else:
+                Wk = torch.stack([S[:, k:k + 4] for k in range(1, H + 1)], 1)
+                v = value_of(Wk.flatten(0, 1), g_of_lane[idx][lane_of].repeat_interleave(H, 0),
+                             Himg.flatten(0, 1) if n_h else None, hidden=bool(a.value_ensemble))
             if a.value_ensemble:   # stacked multi-horizon heads on the SLM hidden state and the Dreamer agent tokens
                 v, hsS = v
                 hf = flatten_agent_out(Himg.flatten(0, 1).float())
@@ -742,7 +833,7 @@ def main():
                 rsum = (disc * alive[:, :H] * rk * valid).sum(1)
                 vl = v.gather(1, last[:, None])[:, 0]
                 tail = a.gamma ** (last + 1).float() * alive.gather(1, (last + 1)[:, None])[:, 0] * vl
-                if hasattr(heads, "cont"):   # native reward: an imagined end is valued by the SLM value of its frame
+                if not rgb_policy and hasattr(heads, "cont"):   # native reward: an imagined end is valued by the SLM value of its frame
                     tail = tail + (a.gamma * disc * alive[:, :H] * pk * v.masked_fill(~valid, 0) * valid).sum(1)
                 sc = rsum + tail
                 if M_ > 1:   # back to one row per plan: mean - pessimism * std over its M dreams
@@ -756,7 +847,7 @@ def main():
                 for j, (jj, c) in enumerate(flat):
                     if c == 0:
                         reward_terms[act_lanes[jj]].append((float(rsum[j]), float(tail[j])))
-            v_now = value_of(Zt, g_of_lane[idx], Hnow)
+            v_now = value_of(rgb if rgb_policy else Zt, g_of_lane[idx], Hnow)
             timing["value"] += time.time() - t3
             if a.counterfactual and a.score == "reward" and t % a.counterfactual == 0:
                 t5 = time.time()
@@ -781,6 +872,7 @@ def main():
                 now_values[act_lanes[j]].append(float(v_now[j]))
                 pos += len(cl)
         acts_now = np.zeros(L, np.int32)
+        choice_by_lane = dict(zip(act_lanes, choice, strict=True)) if recordings else {}
         said.append([""] * L)
         for j, lane in enumerate(act_lanes):
             plan, src, said[-1][lane] = cands[j][choice[j]]
@@ -789,13 +881,15 @@ def main():
             previous[lane] = plan[len(queue[lane]):] or None
         for lane in live:
             acts_now[lane] = queue[lane].pop(0)
+            if lane in state_replay:
+                acts_now[lane] = state_replay[lane]["actions"][t]
             counts[lane][NAMES[acts_now[lane]]] += 1
         played.append(acts_now)
         t4 = time.time()
         if crafter_env:
             r, done, vit = crafter_step(acts_now, active)
             env_done = done & died                                       # a death; the timeout below has no done flag
-            done = done | (steps + 1 >= a.max_steps)
+            done = done | (steps + 1 >= limits)
             ok, lava = np.zeros(L, bool), np.zeros(L, bool)
         else:
             keys, obs, est, r, done, ok, vit, lava = step_v(keys, est, jnp.asarray(acts_now))
@@ -807,9 +901,19 @@ def main():
             ret[lane] += float(r[lane]); steps[lane] = t + 1
             last_vit[lane] = vit[lane]; min_health[lane] = min(min_health[lane], float(vit[lane][0])); in_lava[lane] = bool(lava[lane])
             success[lane] |= bool(ok[lane])
-            if recording:
+            if recording := recordings.get(lane):
                 end = "death" if env_done[lane] else ("limit" if done[lane] else "")
-                recording.finish_step(choice[0], NAMES[acts_now[lane]], np.ascontiguousarray(obs[lane, :63, :63]),
+                if state_replay:
+                    recording.record["fixed_context"] = True
+                    recording.record["parse_failures"] = int(unparsed[lane] - unparsed_before[lane])
+                    if bank_path:
+                        row = state_replay[lane]
+                        recording.record["state_sha256"] = row["snapshot_sha256"][t]
+                        if t + 1 < limits[lane]:
+                            next_hash = sha256(np.ascontiguousarray(obs[lane, :63, :63]).tobytes()).hexdigest()
+                            if end or next_hash != row["rgb_sha256"][t + 1]:
+                                raise ValueError(f"Snapshot replay diverges at seed {row['seed']}, step {t + 2}")
+                recording.finish_step(choice_by_lane[lane], NAMES[acts_now[lane]], np.ascontiguousarray(obs[lane, :63, :63]),
                                       float(r[lane]), unlocked[lane], vit[lane], end)
             if done[lane]:
                 active[lane] = False
@@ -836,7 +940,7 @@ def main():
     for lane, (ti, seed) in enumerate(lanes):
         h, f, dr, en = last_vit[lane]
         if crafter_env:   # "success" of a Crafter episode in the saved trajectories: no death ended it
-            end = "death" if died[lane] else "timeout" if steps[lane] >= a.max_steps else "other"
+            end = "death" if died[lane] else "timeout" if steps[lane] >= limits[lane] else "other"
             success[lane] = not died[lane]
         else:
             end = ("success" if success[lane] else "lava" if in_lava[lane] else
@@ -856,6 +960,9 @@ def main():
         extra = dict(score=float(np.mean([len(u) for u in unlocked])), mean_return=float(ret.mean()),
                      achievement_rates={k: float(np.mean([k in u for u in unlocked])) for k in sorted(crafter.constants.achievements)})
         by_task = extra["achievement_rates"]
+    if rgb_policy:
+        extra.update(rgb_policy=True, value_input="decoded_dreamer_rgb", critic_hl=state.get("critic_hl"),
+                     value_gae_lambda=cfg.get("value_gae_lambda"))
     ends = dict(collections.Counter(e["end"] for e in episodes))
     res = dict(run=run.name, checkpoint=a.checkpoint, step=state["step"], args=vars(a), plan=K, horizon=H, ends=ends, **extra,
                success_rate=extra["score"] if crafter_env else float(success.mean()), successes=int(success.sum()), episodes_n=L,
