@@ -7,8 +7,10 @@ metric names.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from statistics import median
+from math import isfinite
+from statistics import mean, median, pstdev
 from typing import Any
 
 
@@ -55,6 +57,36 @@ def training_metrics(extra_fields: Iterable[Any]) -> dict[str, float]:
         value = _mean(row.get(source) for row in final_rows)
         if value is not None:
             result[target] = value
+    return result
+
+
+def plan_group_metrics(
+    group_ids: Iterable[str], rewards: Iterable[float], advantages: Iterable[float]
+) -> dict[str, float]:
+    """Measure GRPO signal across candidates from the same starting state."""
+    groups = defaultdict(list)
+    for group_id, reward, advantage in zip(group_ids, rewards, advantages, strict=True):
+        groups[group_id].append((reward, advantage))
+    eligible = [group for group in groups.values() if len(group) > 1]
+    if not eligible:
+        return {}
+    reward_stds, advantage_stds = [], []
+    for group in eligible:
+        group_rewards, group_advantages = zip(*group, strict=True)
+        if all(map(isfinite, group_rewards)) and all(map(isfinite, group_advantages)):
+            reward_stds.append(pstdev(group_rewards))
+            advantage_stds.append(pstdev(group_advantages))
+    result = {
+        "train/plan_group_count": float(len(eligible)),
+        "train/plan_group_nonfinite_share": 1.0 - len(advantage_stds) / len(eligible),
+    }
+    if advantage_stds:
+        result.update({
+            "train/plan_group_advantage_std_mean": mean(advantage_stds),
+            "train/plan_group_advantage_std_median": median(advantage_stds),
+            "train/plan_group_reward_std_mean": mean(reward_stds),
+            "train/plan_group_zero_advantage_share": mean(std == 0.0 for std in advantage_stds),
+        })
     return result
 
 

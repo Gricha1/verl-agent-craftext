@@ -158,6 +158,7 @@ def main():
     cfg = state["args"]
     sys.path.insert(0, f"{cfg['repo']}/vlm_pipeline/phase4_world_model")
     from train_slm_reason_act_d4 import EOS, NAMES, SYSTEM, SYSTEM_PLAN, SLMReasonAct, parse_action, parse_plan
+    from hl_critic import attach_for
     from dreamer4.models.tokenizer import FrozenTokenizer
     from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
     K = cfg.get("plan", 0)
@@ -172,7 +173,7 @@ def main():
     n_h = int(state["model"]["h_slot"].shape[0]) if "h_slot" in state["model"] else 0
     d_h = int(state["model"]["h_adapter.0.weight"].shape[1]) if n_h else 0
     model = SLMReasonAct(lm, cfg["readout"], n_h=n_h, d_h=d_h).to(device)
-    model.load_state_dict(state["model"]); model.eval()
+    attach_for(model, state).load_state_dict(state["model"]); model.eval()
     if a.verl_actor:
         actor = torch.load(a.verl_actor, map_location="cpu", weights_only=True)
         mapped = {}
@@ -195,7 +196,6 @@ def main():
         clm = AutoModelForCausalLM.from_pretrained(cst["args"]["init_checkpoint"], dtype=torch.float32)
         clm.resize_token_embeddings(len(text)); clm.tie_weights()
         critic = SLMReasonAct(clm, cst["args"]["readout"], n_h=n_h, d_h=d_h).to(device)
-        from hl_critic import attach_for   # an HL-Gauss critic checkpoint (train_slm_reason_act_d4.py --critic-from) reads its mean
         attach_for(critic, cst).load_state_dict(cst["model"]); critic.eval()
         assert cst["tasks"] == state["tasks"], "critic and policy SLMs have different task lists"
         print("value from the critic", a.critic, flush=True)
@@ -204,7 +204,6 @@ def main():
         est_ = torch.load(cp, map_location="cpu", weights_only=False)
         elm = AutoModelForCausalLM.from_pretrained(est_["args"]["init_checkpoint"], dtype=torch.float32)
         elm.resize_token_embeddings(len(text)); elm.tie_weights()
-        from hl_critic import attach_for
         ec = attach_for(SLMReasonAct(elm, est_["args"]["readout"], n_h=n_h, d_h=d_h).to(device), est_)
         ec.load_state_dict(est_["model"]); ec.eval()
         assert est_["tasks"] == state["tasks"], "critic and policy SLMs have different task lists"

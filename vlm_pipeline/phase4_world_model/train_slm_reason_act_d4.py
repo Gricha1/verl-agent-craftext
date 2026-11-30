@@ -33,6 +33,7 @@ of build_qwen_slm_labels.py (the teacher Qwen's own <reasoning>, its memory drop
 instruction success, so the value is the return of the native Crafter reward, G_t = sum_k gamma^k r_{t+k}, trained where the
 episode ended in a death or at least --value-horizon steps remain before the collection cut it. Targets longer than
 --max-target tokens are left unlabelled (reconstruction and value only).
+--value-loss hl-gauss fits the same returns with cross-entropy over HL-Gauss bins during joint Stage 1 training.
 --value-gae-lambda enables a finite-window GAE return for joint Crafter BC training. Bootstrap values come from the
 current SLM before the optimizer update, without gradients. Validation value MSE retains the original return target.
 
@@ -96,13 +97,15 @@ class SLMReasonAct(SLMRecon):
             return zhat.view(B, self.w, self.n_lat, self.d_lat)
         return zhat.view(B, self.n_lat, self.w, self.d_lat).transpose(1, 2)
 
-    def forward(self, Z, pre, post, post_mask, target, target_mask, Hd=None):
+    def forward(self, Z, pre, post, post_mask, target, target_mask, Hd=None, return_value_logits=False):
         emb, mask, sl = self.prefix(Z, pre, post, post_mask, Hd)
         P = emb.shape[1]
         x = torch.cat([emb, self.embed(target).float()], 1)
         mask = torch.cat([mask, target_mask], 1)
         h = self.backbone(inputs_embeds=x, attention_mask=mask).last_hidden_state
-        value = self.value_head(h[:, P - 1]).squeeze(-1).float()   # last prompt position, "Assistant:\n"
+        value_state = h[:, P - 1]  # last prompt position, "Assistant:\n"
+        value = (self.value_head.logits(value_state) if return_value_logits
+                 else self.value_head(value_state).squeeze(-1).float())
         logits = self.lm_head(h[:, P - 1:-1]).float()             # predicts target[0..L-1]
         return self.recon(h, sl), logits, value
 
@@ -139,6 +142,7 @@ def main():
     p.add_argument("--val", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--from-run", default="")
+    p.add_argument("--resume-checkpoint", type=Path, help="resume a checkpoint from this Stage 1 trainer")
     p.add_argument("--repo", default="/w/repo")
     p.add_argument("--readout", type=int, default=64)
     p.add_argument("--batch", type=int, default=64)
@@ -151,6 +155,7 @@ def main():
     p.add_argument("--generate-samples", type=int, default=512)
     p.add_argument("--lpips-weight", type=float, default=0.2)
     p.add_argument("--value-gamma", type=float, default=0.99)
+    p.add_argument("--value-loss", choices=("mse", "hl-gauss"), default="mse")
     p.add_argument("--value-gae-lambda", type=float, default=None)
     p.add_argument("--value-gae-horizon", type=int, default=32)
     p.add_argument("--seed", type=int, default=7950)
@@ -167,6 +172,9 @@ def main():
                    "with an HL-Gauss value head, trained on the value targets only (cross-entropy), as the ZeroHero critic")
     p.add_argument("--dreamer-h", default="", help="dir with h_train.pt / h_val.pt (cache_dreamer_h.py): Dreamer 4 h_t tokens")
     a = p.parse_args()
+    joint_hl = a.value_loss == "hl-gauss"
+    if a.resume_checkpoint and a.from_run:
+        p.error("--resume-checkpoint restores the existing training state")
     if a.value_gae_lambda is not None:
         if not 0 <= a.value_gae_lambda <= 1 or not 1 <= a.value_gae_horizon <= a.value_horizon:
             p.error("GAE requires lambda in [0, 1] and a horizon within the valid reward window")
@@ -180,11 +188,12 @@ def main():
     from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
 
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    (out / "args.json").write_text(json.dumps(vars(a), indent=1))
+    saved_args = {**vars(a), "resume_checkpoint": str(a.resume_checkpoint) if a.resume_checkpoint else ""}
+    (out / "args.json").write_text(json.dumps(saved_args, indent=1))
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = torch.device("cuda")
     tok = FrozenTokenizer(a.tok, history=4, device=device)
-    lpips = LpipsPerceptual(net="alex", up=128).to(device)
+    lpips = None if a.critic_from else LpipsPerceptual(net="alex", up=128).to(device)
     protos, index, names = tile_prototypes()
     protos, index, names = torch.from_numpy(protos).to(device), torch.from_numpy(index).to(device), list(names)
     text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer) / "tokenizer.json"))
@@ -263,19 +272,26 @@ def main():
         N = len(acts)
         value, vmask = np.zeros(N, np.float32), np.zeros(N, np.float32)
         lab = {}
-        for line in open(Path(a.frame_labels) / f"{root.name}.jsonl"):   # labels of this dir (train / val)
-            r = json.loads(line); lab[r["row"]] = r["reasoning"]
+        if not a.critic_from:
+            with open(Path(a.frame_labels) / f"{root.name}.jsonl") as labels:
+                for line in labels:
+                    r = json.loads(line); lab[r["row"]] = r["reasoning"]
         rows, texts = [], []
         for s, n in zip(man["starts"], man["lengths"]):
             G, ended = 0.0, bool(died[s + n - 1])
             for t in range(n - 2, -1, -1):   # rewards[s + t] is the reward of the action in frame t; the last frame has none
                 G = rew[s + t] + a.value_gamma * G
                 value[s + t] = G; vmask[s + t] = float(ended or n - 1 - t >= a.value_horizon)
+            if a.critic_from:
+                continue
             for t in range(n - 1):
                 if s + t in lab:
                     nxt = acts[s + t:min(s + t + max(a.plan, 1), s + n - 1)]
                     act = (f"<plan>{', '.join(NAMES[x] for x in nxt)}</plan>" if a.plan else f"<action>{NAMES[nxt[0]]}</action>")
                     rows.append(s + t); texts.append(f"<reasoning>\n{lab[s + t]}\n</reasoning>\n{act}")
+        if a.critic_from:
+            return (torch.zeros(N, dtype=torch.long, device=device), torch.from_numpy(value).to(device),
+                    torch.from_numpy(vmask).to(device), None, None, None, None)
         ids = text(texts, add_special_tokens=False)["input_ids"]
         targets, has = [[EOS] for _ in range(N)], np.zeros(N, np.float32)
         long_ = 0
@@ -327,6 +343,12 @@ def main():
         model.load_state_dict(src["model"])
         attach(model)
         print("critic mode: trunk of", a.critic_from, "step", src.get("step"), "HL-Gauss head", model.value_head.cfg, flush=True)
+    elif joint_hl:
+        from hl_critic import attach
+        # Keep initialization of the shared parameters and the batch sampling RNG identical to the MSE run.
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            attach(model)
+        print("joint Stage 1: HL-Gauss Value", model.value_head.cfg, flush=True)
     n_par = sum(v.numel() for v in model.parameters())
     print(f"parameters {n_par/1e6:.2f}M, vocabulary {len(text)}, prompt {pre.shape[1]}+{256 + n_h + a.readout}+{Lp} tokens", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.1)
@@ -345,14 +367,14 @@ def main():
     def evaluate(step):
         model.eval()
         s = dict(mse=0.0, lpips=0.0, nll=0.0, tok=0.0, tok_acc=0.0); n = 0
-        vse = vn = vconst = 0.0
+        vse = vn = vconst = value_ce = 0.0
         hit = {o: 0 for o in OBJECTS}; real_n = {o: 0 for o in OBJECTS}
         for st in range(0, len(val_idx), 128):
             idx = val_idx[st:st + 128]
             Z = windows(zv, fv, idx); x = to_img(xv[idx.cpu()].to(device))
             po, pm, tg, tm = batch_inputs(idx, Tv, TMv, gv)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                zhat, logits, value = model(Z, pre, po, pm, tg, tm, Hd=HD(hV, idx))
+                zhat, logits, value = model(Z, pre, po, pm, tg, tm, Hd=HD(hV, idx), return_value_logits=joint_hl)
                 xh = decode(tok, zhat.float()).float()
             b = len(idx); n += b
             s["mse"] += F.mse_loss(xh, x).item() * b; s["lpips"] += lpips(xh, x).item() * b
@@ -361,6 +383,9 @@ def main():
             s["nll"] += float((ce * lm_mask).sum()); s["tok"] += float(lm_mask.sum())
             s["tok_acc"] += float(((logits.argmax(-1) == tg) & lm_mask).sum())
             m = mv[idx]
+            if joint_hl:
+                value_ce += float(model.value_head.loss(value, vv[idx], m)) * float(m.sum())
+                value = model.value_head.mean(value)
             vse += float(((value - vv[idx]) ** 2 * m).sum()); vconst += float(((vmean - vv[idx]) ** 2 * m).sum()); vn += float(m.sum())
             real, pred = classify_tiles(x, protos, index)[0], classify_tiles(xh, protos, index)[0]
             for o in OBJECTS:
@@ -369,6 +394,8 @@ def main():
         res = dict(mse=s["mse"] / n, lpips=s["lpips"] / n, text_nll=s["nll"] / max(s["tok"], 1), text_token_acc=s["tok_acc"] / max(s["tok"], 1))
         res["psnr"] = float(10 * np.log10(1 / max(res["mse"], 1e-10)))
         res["value_mse"] = vse / max(vn, 1); res["value_mse_const"] = vconst / max(vn, 1)
+        if joint_hl:
+            res["value_ce"] = value_ce / max(vn, 1)
         for o in OBJECTS:
             res[f"slm_recall_{o}"] = hit[o] / max(real_n[o], 1)
         # greedy generation: is the action inside <action></action> the teacher's?
@@ -437,11 +464,41 @@ def main():
                     value_corr=float(torch.corrcoef(torch.stack([y, pr]))[0, 1]), value_mean_pred=float(pr.mean()),
                     value_mean_target=float(y.mean()), n=int(n))
 
+    def restore_training_state():
+        state = torch.load(a.resume_checkpoint, map_location="cpu", weights_only=False)
+        step = int(state["step"])
+        if not 0 <= step < a.steps:
+            raise ValueError(f"Checkpoint step {step} is outside the requested training schedule")
+        if (state["tasks"] != tasks or bool(state.get("critic_hl")) != (joint_hl or bool(a.critic_from))
+                or bool(state.get("critic_from")) != bool(a.critic_from)):
+            raise ValueError("Checkpoint task definitions or critic architecture differ")
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["optimizer"])
+        torch.set_rng_state(state["torch_rng"])
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
+        np.random.set_state(state["numpy_rng"])
+        print(f"Stage 1 restored full training state at step {step}", flush=True)
+        return state
+
+    def save_training_state(state, targets):
+        state.update(optimizer=opt.state_dict(), torch_rng=torch.get_rng_state(),
+                     cuda_rng=torch.cuda.get_rng_state(device), numpy_rng=np.random.get_state())
+        for path in targets:
+            temporary = path.with_suffix(".tmp")
+            torch.save(state, temporary)
+            temporary.replace(path)
+
     log = open(out / "metrics.jsonl", "a")
     if a.critic_from:   # stage-1 critic: value cross-entropy only, on the frames with a value target
-        res = evaluate_critic(0); log.write(json.dumps(res) + "\n"); log.flush(); print("[val]", json.dumps(res), flush=True)
         ti = torch.nonzero(mt > 0)[:, 0]
         best, step, t0, run_ce = None, 0, time.time(), 0.0
+        if a.resume_checkpoint:
+            state = restore_training_state()
+            best, step = state["best"], int(state["step"])
+            gen.set_state(state["val_rng"])
+        else:
+            res = evaluate_critic(0); log.write(json.dumps(res) + "\n"); log.flush(); print("[val]", json.dumps(res), flush=True)
+        start_step = step
         model.train()
         while step < a.steps:
             for g_ in opt.param_groups:
@@ -453,16 +510,19 @@ def main():
             opt.zero_grad(set_to_none=True); loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); step += 1; run_ce += float(loss)
-            if step % 100 == 0:
-                print(f"step {step} value_ce {run_ce / 100:.4f} lr {lr_at(step):.2e} gnorm {gn.item():.2f} "
-                      f"{step / (time.time() - t0):.2f} it/s", flush=True); run_ce = 0.0
+            if (step - start_step) % 100 == 0 or step == a.steps:
+                count = (step - start_step) % 100 or 100
+                print(f"step {step} value_ce {run_ce / count:.4f} lr {lr_at(step):.2e} gnorm {gn.item():.2f} "
+                      f"{(step - start_step) / (time.time() - t0):.2f} it/s", flush=True); run_ce = 0.0
             if step % a.eval_every == 0 or step == a.steps:
                 res = evaluate_critic(step); log.write(json.dumps(res) + "\n"); log.flush(); print("[val]", json.dumps(res), flush=True)
-                state = dict(model=model.state_dict(), step=step, args=vars(a), val=res, tasks=tasks,
-                             critic_hl=model.value_head.cfg, critic_from=a.critic_from)
-                torch.save(state, out / "latest.pt")          # only the final and the best checkpoint are kept
+                targets = [out / "latest.pt"]
                 if best is None or res["value_ce"] < best:
-                    best = res["value_ce"]; torch.save(state, out / "best.pt")
+                    best = res["value_ce"]
+                    targets.append(out / "best.pt")
+                state = dict(model=model.state_dict(), step=step, args=saved_args, val=res, tasks=tasks, best=best,
+                             critic_hl=model.value_head.cfg, critic_from=a.critic_from, val_rng=gen.get_state())
+                save_training_state(state, targets)
         print("TRAIN_DONE", step, flush=True)
         return
     if a.from_run:
@@ -504,9 +564,15 @@ def main():
 
     ema = {}
     step, t0 = 0, time.time()
+    start_step = step
     run = {k: 0.0 for k in ("rec", "text", "val")}
     model.train()
     best = None
+    if a.resume_checkpoint:
+        state = restore_training_state()
+        step = start_step = int(state["step"])
+        ema, best = dict(state["loss_ema"]), state["best"]
+    value_metric = "val_hl_ce" if joint_hl else "val_mse"
     while step < a.steps:
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
@@ -517,14 +583,17 @@ def main():
             x = to_img(xt[idx.cpu()].to(device, non_blocking=True))
             po, pm, tg, tm = batch_inputs(idx, Tt, TMt, gt)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                zhat, logits, value = model(Z, pre, po, pm, tg, tm, Hd=HD(hT, idx))
+                zhat, logits, value = model(Z, pre, po, pm, tg, tm, Hd=HD(hT, idx), return_value_logits=joint_hl)
                 xh = decode(tok, zhat).float()
             lm_mask = (tm.bool() & Ht[idx].bool()[:, None]).float()
             ce = F.cross_entropy(logits.transpose(1, 2), tg, reduction="none")
             target = vt[idx] if a.value_gae_lambda is None else gae_target(idx)
+            vm = mt[idx]
+            value_loss = (model.value_head.loss(value, target, vm) if joint_hl
+                          else ((value - target) ** 2 * vm).sum() / vm.sum().clamp_min(1))
             terms = dict(rec=F.mse_loss(xh, x) + a.lpips_weight * lpips(xh, x),
                          text=(ce * lm_mask).sum() / lm_mask.sum().clamp_min(1),
-                         val=((value - target) ** 2 * mt[idx]).sum() / mt[idx].sum().clamp_min(1))
+                         val=value_loss)
             loss = 0.0
             for k, v in terms.items():
                 ema[k] = v.item() if k not in ema else .99 * ema[k] + .01 * v.item()
@@ -535,19 +604,25 @@ def main():
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step(); step += 1
         if step % 100 == 0:
-            print(f"step {step} rec {run['rec']/100:.5f} text_ce {run['text']/100:.4f} val_mse {run['val']/100:.5f} "
-                  f"lr {lr_at(step):.2e} gnorm {gn.item():.2f} {step/(time.time()-t0):.2f} it/s", flush=True)
+            print(f"step {step} rec {run['rec']/100:.5f} text_ce {run['text']/100:.4f} {value_metric} {run['val']/100:.5f} "
+                  f"lr {lr_at(step):.2e} gnorm {gn.item():.2f} {(step-start_step)/(time.time()-t0):.2f} it/s", flush=True)
             run = {k: 0.0 for k in run}
         if step % a.eval_every == 0 or step == a.steps:
             res = evaluate(step)
             log.write(json.dumps(res) + "\n"); log.flush()
             print("[val]", json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in res.items()})[:1500], flush=True)
-            state = dict(model=model.state_dict(), step=step, args=vars(a), val=res, tasks=tasks)
-            torch.save(state, out / "latest.pt")
+            is_best = best is None or res["text_nll"] < best
+            if is_best:
+                best = res["text_nll"]
+            state = dict(model=model.state_dict(), step=step, args=saved_args, val=res, tasks=tasks,
+                         loss_ema=ema, best=best)
+            if joint_hl:
+                state["critic_hl"] = model.value_head.cfg
             (out / "checkpoints").mkdir(exist_ok=True)
-            torch.save(state, out / "checkpoints" / f"step_{step:06d}.pt")
-            if best is None or res["text_nll"] < best:
-                best = res["text_nll"]; torch.save(state, out / "best.pt")
+            targets = [out / "checkpoints" / f"step_{step:06d}.pt", out / "latest.pt"]
+            if is_best:
+                targets.append(out / "best.pt")
+            save_training_state(state, targets)
     print("TRAIN_DONE", step, flush=True)
 
 

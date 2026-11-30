@@ -121,6 +121,7 @@ def check(args, st, output, tokenizer, markers) -> None:
     from transformers import AutoModelForCausalLM
     sys.path.insert(0, str(args.phase4))
     from train_slm_reason_act_d4 import SLMReasonAct, SYSTEM_PLAN
+    from hl_critic import attach_for
 
     torch.manual_seed(0)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -128,7 +129,7 @@ def check(args, st, output, tokenizer, markers) -> None:
     n_text = st["model"]["lm_head.weight"].shape[0]
     lm.resize_token_embeddings(n_text); lm.tie_weights()
     ref = SLMReasonAct(lm, int(st["args"]["readout"])).to(dev)
-    ref.load_state_dict(st["model"]); ref.eval()
+    attach_for(ref, st).load_state_dict(st["model"]); ref.eval()
     pol = AutoModelForCausalLM.from_pretrained(output, trust_remote_code=True, dtype=torch.float32).to(dev).eval()
     plan = int(st["args"].get("plan") or 0)
     pre_txt = "System:\n" + SYSTEM_PLAN.format(plan) + "\nUser:\n"

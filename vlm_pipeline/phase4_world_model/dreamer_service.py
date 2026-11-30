@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 class Service:
-    def __init__(self, a):
+    def __init__(self, a, *, rgb_critic=None, rgb_text=None, rgb_tasks=None):
         import torch
         import torch.nn.functional as F
         from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
@@ -55,23 +55,36 @@ class Service:
         world = WorldModel(a.dyn, device=dev, n_agent=int(hck["n_agent"]))
         world.load_dynamics_weights(hck["dyn"])
         self.dyn = world.dyn.eval()
+        self.conditioned = hasattr(self.dyn, "crafter_text")
+        if self.conditioned:
+            if self.window != 4 or hasattr(self.dyn, "crafter_memory"):
+                raise ValueError("This rollout service supports the four-frame Crafter text model")
+            from dreamer4.crafter_text import bind, prior_text
+            from dreamer4.models.dynamics import align_actions, sample_one_timestep
+
+            self.bind_text, self.prior_text = bind, prior_text
+            self.align_actions, self.sample_one_timestep = align_actions, sample_one_timestep
         self.heads = build_agent_heads(hck["agent_cfg"]).to(dev).eval()
         self.heads.load_state_dict(hck["agent"])
         self.cont = hasattr(self.heads, "cont")
         from dreamer4.models.agent_heads import terminal_bins
         self.term_bin = None if self.cont else terminal_bins(self.heads.reward, world.continues_from_reward, dev)
         man = world.dataset.manifest
-        self.critics = []
-        for cp in [a.critic] + [x for x in a.extra_critics.split(",") if x]:
-            cst = torch.load(cp, map_location="cpu", weights_only=False)
-            text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer or cst["args"]["text_tokenizer"]) / "tokenizer.json"))
-            lm = AutoModelForCausalLM.from_pretrained(a.init or cst["args"]["init_checkpoint"], dtype=torch.float32)
-            lm.resize_token_embeddings(len(text)); lm.tie_weights()
-            cr = attach_for(SLMReasonAct(lm, cst["args"]["readout"]).to(dev), cst)
-            cr.load_state_dict(cst["model"]); cr.eval()
-            self.critics.append(cr)
-            self.tasks = cst["tasks"]
-            plan = int(cst["args"].get("plan") or 16)
+        self.shared_rgb_critic = rgb_critic is not None
+        self.critics = [rgb_critic] if self.shared_rgb_critic else []
+        if self.shared_rgb_critic:
+            text, self.tasks, plan = rgb_text, rgb_tasks, 16
+        else:
+            for cp in [a.critic] + [x for x in a.extra_critics.split(",") if x]:
+                cst = torch.load(cp, map_location="cpu", weights_only=False)
+                text = PreTrainedTokenizerFast(tokenizer_file=str(Path(a.text_tokenizer or cst["args"]["text_tokenizer"]) / "tokenizer.json"))
+                lm = AutoModelForCausalLM.from_pretrained(a.init or cst["args"]["init_checkpoint"], dtype=torch.float32)
+                lm.resize_token_embeddings(len(text)); lm.tie_weights()
+                cr = attach_for(SLMReasonAct(lm, cst["args"]["readout"]).to(dev), cst)
+                cr.load_state_dict(cst["model"]); cr.eval()
+                self.critics.append(cr)
+                self.tasks = cst["tasks"]
+                plan = int(cst["args"].get("plan") or 16)
         enc = lambda s: text.encode(s, add_special_tokens=False)
         self.pre = torch.tensor([enc("System:\n" + SYSTEM_PLAN.format(plan) + "\nUser:\n")], device=dev)
         posts = [enc(f"\nTask: {t}\nAssistant:\n") for t in self.tasks]
@@ -91,13 +104,17 @@ class Service:
             if self.learn or len(self.critics) != 1 or self.window != 4:
                 raise ValueError("Online Dreamer needs one critic, four-frame windows, and no legacy critic learner")
             self.hl = hasattr(self.critics[0].value_head, "logits")
+            if getattr(a, "require_hl", False) and not self.hl:
+                raise ValueError("This Stage 2 run requires the trained HL-Gauss critic")
             self.online = OnlineDreamer(self, world)
         if a.world_resume:
             if self.online is None:
                 raise ValueError("--world-resume requires online Dreamer")
             print(json.dumps(self.online.restore(a.world_resume)), flush=True)
         self.stats = dict(scored=0, seconds=0.0)
-        print(json.dumps(dict(loaded=True, tasks=self.tasks, H=self.H, K=a.K, critics=len(self.critics), cont=self.cont)), flush=True)
+        print(json.dumps(dict(loaded=True, tasks=self.tasks, H=self.H, K=a.K, critics=len(self.critics),
+                              critic_head="hl-gauss" if hasattr(self.critics[0].value_head, "logits") else "scalar",
+                              cont=self.cont, crafter_text=self.conditioned)), flush=True)
 
     # ---------------- the Stage-1 scorer (eval_slm_d4_env.py) ----------------
     def value_of(self, Z, gi):
@@ -114,19 +131,35 @@ class Service:
             vs.append(vk.mean(0) - a.critic_pessimism * vk.std(0) if len(vk) > 1 else vk[0])
         return torch.cat(vs)
 
-    def dream(self, zc, acts):
+    def dream(self, zc, acts, prior=None):
         torch, a = self.torch, self.a
         outs = []
         for s in range(0, zc.shape[0], a.chunk):
-            zf = torch.cat([zc[s:s + a.chunk], zc[s:s + a.chunk, -1:].expand(-1, self.H, -1, -1)], 1)
-            oh = self.F.one_hot(acts[s:s + a.chunk], 17).float()
+            sl = slice(s, s + a.chunk)
+            z = zc[sl]
+            oh = self.F.one_hot(acts[sl], 17).float()
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                d, _, _ = self.windowed_rollout(self.dyn, z_full=zf, actions=oh, window=self.window, ctx=self.ctx, K=a.K,
-                                                k_max=self.k_max, tau_ctx=self.tau_ctx)
+                if prior is None:
+                    zf = torch.cat([z, z[:, -1:].expand(-1, self.H, -1, -1)], 1)
+                    d, _, _ = self.windowed_rollout(
+                        self.dyn, z_full=zf, actions=oh, window=self.window, ctx=self.ctx,
+                        K=a.K, k_max=self.k_max, tau_ctx=self.tau_ctx,
+                    )
+                else:
+                    for depth in range(self.H):
+                        text = prior[sl, depth + 1:depth + 5].clone()
+                        text[:, 0] = 0
+                        actions = self.align_actions(oh[:, depth:depth + self.ctx], self.window)
+                        predicted, _ = self.sample_one_timestep(
+                            self.bind_text(self.dyn, text), past_packed=z[:, -self.ctx:], actions=actions,
+                            K=a.K, k_max=self.k_max, tau_ctx=self.tau_ctx,
+                        )
+                        z = torch.cat([z, predicted.float().clamp(-1, 1)[:, None]], dim=1)
+                    d = z[:, -self.H:]
             outs.append(d.float())
         return torch.cat(outs)
 
-    def agent_scan(self, S, into, fresh, gi, ks):
+    def agent_scan(self, S, into, fresh, gi, ks, prior=None):
         torch, a, dev = self.torch, self.a, self.dev
         C = S.shape[0]
         task = torch.tensor([self.head_task[self.tasks[int(g)]] for g in gi.tolist()], device=dev)
@@ -145,6 +178,10 @@ class Service:
                     av[:, j, 17] = 1.0
             avs.append(av)
         zw, av, task = torch.cat(zws), torch.cat(avs), task.repeat(len(ks))
+        text = None
+        if prior is not None:
+            text = torch.cat([prior[:, k:k + 4] for k in ks]).clone()
+            text[:, 0] = 0
         out_r, out_p = [], []
         for s0 in range(0, zw.shape[0], a.chunk):
             sl = slice(s0, s0 + a.chunk)
@@ -152,8 +189,9 @@ class Service:
             st = torch.full((B, 4), self._log2_int(self.k_max), device=dev, dtype=torch.long)
             sg = torch.full((B, 4), sig, device=dev, dtype=torch.long)
             ag = self.heads.tokens((B, 4), task_ids=task[sl].reshape(B, 1).expand(B, 4), device=dev)
+            model = self.dyn if text is None else self.bind_text(self.dyn, text[sl])
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                out = self.dyn(av[sl], st, sg, (1 - self.tau_ctx) * zw[sl], agent_tokens=ag)
+                out = model(av[sl], st, sg, (1 - self.tau_ctx) * zw[sl], agent_tokens=ag)
             hh = out[-1][:, -1].float()
             lr_ = self.heads.reward.at(self.flatten_agent_out(hh), 0).float()
             out_r.append(self.heads.reward.mean(lr_))
@@ -163,7 +201,7 @@ class Service:
                 out_p.append((lr_.softmax(-1) * self.term_bin).sum(-1))
         return torch.cat(out_r).view(len(ks), C).T, torch.cat(out_p).view(len(ks), C).T
 
-    def score_rows(self, lane_z, lane_played, lane_t, lane_g, plans):
+    def score_rows(self, lane_z, lane_played, lane_t, lane_g, plans, prior=None, *, components=False):
         """lane_z [n, >=4, 64, 16] latent history (last 4 used), lane_played [n, 3] a_{t-3..t-1}, lane_t [n] step index,
         lane_g [n] task id; plans: per row a list of action ids. Returns the score per row."""
         torch, a, dev, H, ctx = self.torch, self.a, self.dev, self.H, self.ctx
@@ -180,9 +218,9 @@ class Service:
             acts.append(p + [0] * (H - len(p))); valid.append([k < len(p) for k in range(H)])
         acts = torch.cat([before, torch.tensor(acts, device=dev)], 1)
         valid = torch.tensor(valid, device=dev)
-        d = self.dream(Zt[:, 4 - ctx:], acts)                                     # [C, H, 64, 16]
+        prior = None if prior is None else prior[rows]
+        d = self.dream(Zt[:, 4 - ctx:], acts, prior)                              # [C, H, 64, 16]
         S = torch.cat([Zt, d], 1)
-        Wk = torch.stack([S[:, k:k + 4] for k in range(1, H + 1)], 1)
         into = torch.cat([into_real, acts[:, ctx - 1:]], 1)
         # fresh flags differ per row only at the episode start (t < 3): group rows by their pattern
         rk = torch.zeros(len(rows), H, device=dev); pk = torch.zeros(len(rows), H, device=dev)
@@ -192,17 +230,35 @@ class Service:
         g = lane_g[rows]
         for pat, idx in pats.items():
             ix = torch.tensor(idx, device=dev)
-            r_, p_ = self.agent_scan(S[ix], into[ix], list(pat) + [True] * H, g[ix], list(range(1, H + 1)))
+            r_, p_ = self.agent_scan(S[ix], into[ix], list(pat) + [True] * H, g[ix],
+                                    list(range(1, H + 1)), None if prior is None else prior[ix])
             rk[ix], pk[ix] = r_, p_
-        v = self.value_of(Wk.flatten(0, 1), g.repeat_interleave(H, 0)).view(-1, H)
         last = valid.long().sum(1) - 1
         alive = torch.cumprod(torch.cat([torch.ones_like(pk[:, :1]), 1 - pk], 1), 1)
         disc = a.gamma ** torch.arange(H, device=dev, dtype=torch.float32)
         rsum = (disc * alive[:, :H] * rk * valid).sum(1)
-        vl = v.gather(1, last[:, None])[:, 0]
+        if self.shared_rgb_critic:
+            if any(len(plan) != H for plan in plans):
+                raise ValueError("RGB Dreamer branches require a fixed horizon")
+            values = []
+            for start in range(0, len(S), a.decode_chunk):
+                part = slice(start, start + a.decode_chunk)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    images = self.tok.decode_latents(S[part])[:, -4:]
+                rgb = (images.float().permute(0, 1, 3, 4, 2).clamp(0, 1) * 255).round().to(torch.uint8)
+                values.append(self.value_of(rgb, g[part]))
+            vl = torch.cat(values)
+        else:
+            Wk = torch.stack([S[:, k:k + 4] for k in range(1, H + 1)], 1)
+            v = self.value_of(Wk.flatten(0, 1), g.repeat_interleave(H, 0)).view(-1, H)
+            vl = v.gather(1, last[:, None])[:, 0]
         tail = a.gamma ** (last + 1).float() * alive.gather(1, (last + 1)[:, None])[:, 0] * vl
-        if self.cont:
+        if self.cont and not self.shared_rgb_critic:
             tail = tail + (a.gamma * disc * alive[:, :H] * pk * v.masked_fill(~valid, 0) * valid).sum(1)
+        if components:
+            if M_ != 1:
+                raise ValueError("Plan components require one Dreamer rollout per branch")
+            return rsum, tail
         sc = rsum + tail
         if M_ > 1:
             scm = sc.view(-1, M_)
@@ -301,6 +357,16 @@ class Service:
         frames_hist, z_hist, played, steps, g = None, None, None, None, None
         learn, ep_w, ep_r = False, None, None   # learn: a training rollout records its episodes for the critic
         recent_actions = None
+        observed_text = None
+
+        def text_prior(lanes):
+            rows = np.zeros((len(lanes), 4 + self.H, 66), dtype=np.int32)
+            for i, lane in enumerate(lanes):
+                past = observed_text[lane]
+                if len(past) > 1:
+                    rows[i, 5 - len(past):4] = past[:-1]
+                rows[i, 4:] = past[-1]
+            return torch.from_numpy(rows).to(dev)
 
         def windows(lanes):
             return torch.stack([torch.stack(z_hist[l][-4:]) for l in lanes]).reshape(len(lanes), -1).float().cpu().numpy()
@@ -335,8 +401,16 @@ class Service:
                         frames_hist, z_hist, played, steps, g = [None] * L, [None] * L, [None] * L, [0] * L, [0] * L
                         ep_w, ep_r = [[] for _ in range(L)], [[] for _ in range(L)]
                         recent_actions = [[] for _ in range(L)]
+                        observed_text = [[] for _ in range(L)]
+                        texts = rest[3] if len(rest) > 3 else None
                     else:
-                        lanes, frames, tasks = rest
+                        lanes, frames, tasks = rest[:3]
+                        texts = rest[3] if len(rest) > 3 else None
+                    if self.conditioned:
+                        if texts is None or np.shape(texts) != (len(lanes), 66):
+                            raise ValueError("Expected one Crafter text context per starting observation")
+                        for l, text in zip(lanes, texts, strict=True):
+                            observed_text[l] = [text]
                     to = lambda f: torch.from_numpy(np.ascontiguousarray(f)).to(dev)
                     for l, f, t in zip(lanes, frames, tasks):
                         frames_hist[l] = [to(f)]                                             # real frames so far (up to 4)
@@ -353,6 +427,12 @@ class Service:
                     lanes, actions, frames = rest[:3]
                     rewards = rest[3] if len(rest) > 3 else [0.0] * len(lanes)
                     ends = rest[4] if len(rest) > 4 else [""] * len(lanes)
+                    if self.conditioned:
+                        texts = rest[5] if len(rest) > 5 else None
+                        if texts is None or np.shape(texts) != (len(lanes), 66):
+                            raise ValueError("Expected one Crafter text context per new observation")
+                        for l, text in zip(lanes, texts, strict=True):
+                            observed_text[l] = observed_text[l][-4:] + [text]
                     for l, a_, f in zip(lanes, actions, frames):
                         keep = 7 if self.online else 3
                         frames_hist[l] = frames_hist[l][-keep:] + [torch.from_numpy(np.ascontiguousarray(f)).to(dev)]
@@ -367,7 +447,8 @@ class Service:
                         z_hist[l] = z_hist[l][-3:] + [zn[i]]
                         if (learn and self.online and len(frames_hist[l]) == 8
                                 and (ends[i] or (steps[l] + l) % 4 == 0)):
-                            samples.append((frames_hist[l], recent_actions[l], rewards[i], ends[i], g[l]))
+                            sample = (frames_hist[l], recent_actions[l], rewards[i], ends[i], g[l])
+                            samples.append(sample + (np.stack(observed_text[l]),) if self.conditioned else sample)
                         if learn and self.learn:
                             ep_w[l].append(torch.stack(z_hist[l][-4:])); ep_r[l].append(float(rewards[i]))
                             if ends[i] and len(ep_r[l]) >= 2:
@@ -399,6 +480,13 @@ class Service:
                     with self.lock:
                         self.online.save(*rest)
                     connection.send(True)
+                elif name == "teacher_critic":
+                    if self.online is None:
+                        raise ValueError("Crafter teacher critic updates require online Dreamer")
+                    with self.lock:
+                        info = self.online.teacher_critic(*rest)
+                    print(json.dumps(info), flush=True)
+                    connection.send(info)
                 elif name == "score":
                     lanes, plans = rest
                     t0 = time.time()
@@ -407,7 +495,8 @@ class Service:
                     lt = torch.tensor([steps[l] for l in lanes], device=dev)
                     lg = torch.tensor([g[l] for l in lanes], device=dev)
                     with self.lock, torch.no_grad():
-                        sc = self.score_rows(lz, lp, lt, lg, plans)
+                        prior = text_prior(lanes) if self.conditioned else None
+                        sc = self.score_rows(lz, lp, lt, lg, plans, prior)
                     self.stats["scored"] += len(plans); self.stats["seconds"] += time.time() - t0
                     connection.send(sc.float().cpu().numpy())
                 else:
@@ -434,6 +523,7 @@ def main() -> None:
     p.add_argument("--tok", required=True, help="Dreamer 4 tokenizer checkpoint (the SLM's)")
     p.add_argument("--world-resume", type=Path, help="dreamer_online.pt beside the veRL checkpoint")
     p.add_argument("--critic", required=True, help="SLM checkpoint whose value head scores the imagined windows")
+    p.add_argument("--require-hl", action="store_true", help="Reject a scalar checkpoint for an HL-Gauss run")
     p.add_argument("--extra-critics", default="")
     p.add_argument("--critic-pessimism", type=float, default=0.0)
     p.add_argument("--text-tokenizer", default="", help="override the critic checkpoint's text_tokenizer path")

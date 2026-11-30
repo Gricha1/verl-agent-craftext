@@ -61,9 +61,16 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     if entropy is not None:
         entropy = no_padding_2_padding(entropy, data)
 
+    teacher_rows = data.get("crafter_teacher_demo")
+    bc_tokens = tu.get_non_tensor_data(data, key="crafter_bc_tokens", default=0)
+    bc_weight = tu.get_non_tensor_data(data, key="crafter_bc_weight", default=0)
+    phase_text_tokens = tu.get_non_tensor_data(data, key="crafter_phase_text_tokens", default=1)
+    phase_beta = tu.get_non_tensor_data(data, key="crafter_phase_beta", default=0)
     # global batch info for loss aggregation
     config.global_batch_info["dp_size"] = data["dp_size"]
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
+    if bc_tokens:
+        config.global_batch_info["batch_num_tokens"] -= bc_tokens
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
 
@@ -91,6 +98,9 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
+    if teacher_rows is not None:
+        teacher_mask = response_mask & teacher_rows[:, None]
+        response_mask = response_mask & ~teacher_rows[:, None]
     # compute policy loss
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
@@ -118,6 +128,18 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics.update(pg_metrics)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     policy_loss = pg_loss
+
+    if "crafter_phase_kl_sum" in model_output:
+        text_kl = model_output["crafter_phase_kl_sum"] / phase_text_tokens
+        policy_loss = policy_loss + phase_beta * text_kl
+        metrics["text_kl"] = Metric(value=text_kl, aggregation=AggregationType.SUM)
+
+    if teacher_rows is not None:
+        bc_loss = -masked_sum(log_prob, teacher_mask) / bc_tokens
+        policy_loss = policy_loss + bc_weight * bc_loss
+        metrics["bc_loss"] = Metric(value=bc_loss, aggregation=AggregationType.SUM)
+        metrics["bc_tokens"] = Metric(value=teacher_mask.sum(), aggregation=AggregationType.SUM)
+        metrics["bc_examples"] = Metric(value=teacher_rows.sum(), aggregation=AggregationType.SUM)
 
     # add entropy loss
     if entropy is not None:
